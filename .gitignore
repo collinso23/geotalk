@@ -1,0 +1,7 @@
+# Conversation logs: full transcripts, kept local unless you choose to share one.
+runs/
+
+# Local machine settings (agent executable paths, port).
+geotalk.config.json
+
+node_modules/

@@ -1,0 +1,16 @@
+{
+  // Node 24 runs these .ts files directly by stripping types; nothing is compiled.
+  // This file is only for editors and an optional `tsc --noEmit` check.
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true
+  },
+  "include": ["src", "test"]
+}

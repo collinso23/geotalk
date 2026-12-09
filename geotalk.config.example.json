@@ -1,0 +1,8 @@
+{
+  "port": 4317,
+  "claudePath": "C:\\Users\\you\\.local\\bin\\claude.exe",
+  "codexPath": "C:\\Users\\you\\AppData\\Local\\OpenAI\\Codex\\bin\\<hash>\\codex.exe",
+  "turnTimeoutMs": 600000,
+  "maxTurnLimit": 30,
+  "defaultTurnLimit": 10
+}
