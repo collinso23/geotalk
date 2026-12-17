@@ -2,14 +2,16 @@
 // auto-detected; put overrides in geotalk.config.json (see the example file).
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 
 export interface Config {
   port: number;
   claudePath: string | null;
   codexPath: string | null;
+  /** How codexPath was chosen: every Codex found and the version it reported. Set at startup, never read from the file. */
+  codexSearch: CodexSearch;
   /** Folder for conversation logs (one JSONL file per conversation). */
   runsDir: string;
   /** Agents run in empty folders under here, one per conversation and agent. */
@@ -25,6 +27,8 @@ export interface AgentInfo {
   path: string | null;
   version: string | null;
   available: boolean;
+  /** Where the path came from, in plain words (Codex only for now). */
+  from?: string;
 }
 
 export const PROJECT_ROOT = join(import.meta.dirname, '..');
@@ -40,28 +44,159 @@ function onPath(names: string[]): string | null {
   return null;
 }
 
-function newestCodexInAppFolder(): string | null {
-  const base = join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'OpenAI', 'Codex', 'bin');
-  if (!existsSync(base)) return null;
-  const found = readdirSync(base)
-    .map((d) => join(base, d, 'codex.exe'))
-    .filter((p) => existsSync(p))
-    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
-  return found[0] ?? null;
-}
-
 function detectClaude(): string | null {
   const local = join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
   return onPath(process.platform === 'win32' ? ['claude.exe', 'claude.cmd'] : ['claude']) ?? (existsSync(local) ? local : null);
 }
 
-function detectCodex(): string | null {
-  return onPath(process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex']) ?? newestCodexInAppFolder();
+// ---- finding Codex ----------------------------------------------------------
+//
+// The Codex desktop app is a Microsoft Store package. Its CLI sits in a
+// protected folder whose name changes with every update, so we ask Windows
+// where the package is at each start. Older installs left builds in
+// %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\, and a codex on PATH may exist too.
+
+export type CodexSource = 'config' | 'store' | 'path' | 'app-folder';
+
+export interface CodexCandidate {
+  path: string;
+  source: CodexSource;
+  /** What `codex --version` printed, or null if it didn't run. */
+  version: string | null;
 }
 
+export interface CodexSearch {
+  /** The one geotalk runs, or null if none was found or none ran. */
+  chosen: CodexCandidate | null;
+  /** Everything checked, in the order checked: store app, PATH, older app folder (or only the config file's path). */
+  candidates: CodexCandidate[];
+}
+
+/** What the search needs from the machine. Tests pass fakes; `machineLookup` is the real one. */
+export interface CodexLookup {
+  storeApp(): string[];
+  onPath(): string[];
+  appFolder(): string[];
+  version(exe: string): string | null;
+}
+
+export const CODEX_FROM: Record<CodexSource, string> = {
+  config: 'geotalk.config.json',
+  store: 'the Codex Store app',
+  path: 'PATH',
+  'app-folder': 'the older Codex app folder',
+};
+
+/**
+ * Picks the Codex to run. A path from geotalk.config.json is used as is, and
+ * nothing else is searched. Otherwise the Store app's copy wins; if it is
+ * missing or doesn't run, the newest version on PATH or in the older app
+ * folder is used. Only copies whose `--version` ran are chosen.
+ */
+export function findCodex(configPath: string | null | undefined, look: CodexLookup): CodexSearch {
+  if (configPath) {
+    const only: CodexCandidate = { path: configPath, source: 'config', version: look.version(configPath) };
+    return { chosen: only, candidates: [only] };
+  }
+  const seen = new Set<string>();
+  const candidates: CodexCandidate[] = [];
+  const add = (paths: string[], source: CodexSource) => {
+    for (const p of paths) {
+      const key = process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push({ path: p, source, version: look.version(p) });
+    }
+  };
+  add(look.storeApp(), 'store');
+  add(look.onPath(), 'path');
+  add(look.appFolder(), 'app-folder');
+
+  const ran = candidates.filter((c) => c.version !== null);
+  const store = ran.filter((c) => c.source === 'store');
+  const pool = store.length > 0 ? store : ran;
+  // Newest first. The sort is stable, so on a tie the earlier-checked one stays first.
+  const chosen = [...pool].sort((a, b) => compareVersions(b.version, a.version))[0] ?? null;
+  return { chosen, candidates };
+}
+
+/** Reads "codex-cli 0.178.0-alpha.5" as [0, 178, 0] plus the pre-release part ["alpha", "5"]. */
+function parseVersion(text: string | null): { nums: number[]; pre: string[] } | null {
+  const m = /(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?/.exec(text ?? '');
+  if (!m) return null;
+  return { nums: m[1].split('.').map(Number), pre: m[2] ? m[2].split('.') : [] };
+}
+
+/**
+ * Orders version texts like semantic versions: number by number, and a release
+ * after its pre-releases (0.178.0-alpha.5 < 0.178.0). Text with no version in
+ * it sorts first. Returns <0, 0 or >0.
+ */
+export function compareVersions(a: string | null, b: string | null): number {
+  const va = parseVersion(a);
+  const vb = parseVersion(b);
+  if (!va || !vb) return (va ? 1 : 0) - (vb ? 1 : 0);
+  for (let i = 0; i < Math.max(va.nums.length, vb.nums.length); i++) {
+    const d = (va.nums[i] ?? 0) - (vb.nums[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  if (va.pre.length === 0 || vb.pre.length === 0) return vb.pre.length - va.pre.length;
+  for (let i = 0; i < Math.max(va.pre.length, vb.pre.length); i++) {
+    const x = va.pre[i];
+    const y = vb.pre[i];
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn && Number(x) !== Number(y)) return Number(x) - Number(y);
+    if (xn !== yn) return xn ? -1 : 1;
+    if (!xn && x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Install folders of the Codex Store app, from Windows. Empty if it isn't installed, or PowerShell fails or is slow. */
+function codexStoreFolders(): string[] {
+  if (process.platform !== 'win32') return [];
+  const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-AppxPackage -Name OpenAI.Codex | ForEach-Object { $_.InstallLocation }';
+  try {
+    const out = execFileSync(existsSync(ps) ? ps : 'powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out.replace(/^\uFEFF/, '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function codexAppFolderBuilds(): string[] {
+  const base = join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'OpenAI', 'Codex', 'bin');
+  try {
+    return readdirSync(base).map((d) => join(base, d, 'codex.exe')).filter((p) => existsSync(p));
+  } catch {
+    return [];
+  }
+}
+
+export const machineLookup: CodexLookup = {
+  storeApp: () => codexStoreFolders().map((dir) => join(dir, 'app', 'resources', 'codex.exe')).filter((p) => existsSync(p)),
+  onPath: () => {
+    const found = onPath(process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex']);
+    return found ? [found] : [];
+  },
+  appFolder: codexAppFolderBuilds,
+  version: (exe) => versionOf(exe),
+};
+
+/** What geotalk.config.json and the command line may set. */
+type Overrides = Partial<Omit<Config, 'codexSearch'>>;
+
 /** Command-line overrides: `--port <n>` and `--runs <folder>` (handy for a second, separate board). */
-function argOverrides(argv: string[]): Partial<Config> {
-  const out: Partial<Config> = {};
+function argOverrides(argv: string[]): Overrides {
+  const out: Overrides = {};
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
     else if (argv[i] === '--runs' && argv[i + 1]) out.runsDir = argv[++i];
@@ -71,15 +206,17 @@ function argOverrides(argv: string[]): Partial<Config> {
 
 export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
   const file = join(PROJECT_ROOT, 'geotalk.config.json');
-  let overrides: Partial<Config> = {};
+  let overrides: Overrides = {};
   if (existsSync(file)) {
-    overrides = JSON.parse(readFileSync(file, 'utf8')) as Partial<Config>;
+    overrides = JSON.parse(readFileSync(file, 'utf8')) as Overrides;
   }
   overrides = { ...overrides, ...argOverrides(argv) };
+  const codexSearch = findCodex(overrides.codexPath, machineLookup);
   return {
     port: overrides.port ?? 4317,
     claudePath: overrides.claudePath ?? detectClaude(),
-    codexPath: overrides.codexPath ?? detectCodex(),
+    codexPath: codexSearch.chosen?.path ?? null,
+    codexSearch,
     runsDir: overrides.runsDir ?? join(PROJECT_ROOT, 'runs'),
     workRoot: overrides.workRoot ?? join(tmpdir(), 'geotalk-agents'),
     turnTimeoutMs: overrides.turnTimeoutMs ?? 10 * 60 * 1000,
@@ -99,10 +236,17 @@ function versionOf(exe: string | null): string | null {
 
 export function describeAgents(config: Config): AgentInfo[] {
   const claudeVersion = versionOf(config.claudePath);
-  const codexVersion = versionOf(config.codexPath);
+  const codex = config.codexSearch.chosen; // its version was read while searching
   return [
     { kind: 'claude', label: 'Claude Code', path: config.claudePath, version: claudeVersion, available: Boolean(config.claudePath && claudeVersion) },
-    { kind: 'codex', label: 'Codex', path: config.codexPath, version: codexVersion, available: Boolean(config.codexPath && codexVersion) },
+    {
+      kind: 'codex',
+      label: 'Codex',
+      path: config.codexPath,
+      version: codex?.version ?? null,
+      available: Boolean(config.codexPath && codex?.version),
+      ...(codex ? { from: CODEX_FROM[codex.source] } : {}),
+    },
     { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true },
   ];
 }

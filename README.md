@@ -14,7 +14,12 @@ npm start
 
 Then open http://127.0.0.1:4317. The server only accepts connections from this machine.
 
-At startup the server prints which agent CLIs it found. It looks for `claude` and `codex` on your PATH, then in their usual install folders (`%USERPROFILE%\.local\bin\claude.exe`, and the newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`). To point it elsewhere, copy `geotalk.config.example.json` to `geotalk.config.json` and edit it.
+At startup the server prints which agent CLIs it chose, with each one's version and path. It looks in these places:
+
+- **Claude Code:** `claude` on your PATH, then `%USERPROFILE%\.local\bin\claude.exe`.
+- **Codex:** first the copy inside the Codex desktop app. The app is a Microsoft Store package, installed in a protected folder whose name changes with every update (`C:\Program Files\WindowsApps\OpenAI.Codex_<version>_x64__…\app\resources\codex.exe`). So at each start, geotalk asks Windows where the package is (`Get-AppxPackage OpenAI.Codex`, about half a second). If the app isn't installed or its copy doesn't run, geotalk uses the newest version it finds on your PATH or in the older app folder (`%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`). It runs `codex --version` on each copy to compare them. Copies it found but didn't use are listed under "Not used".
+
+To point it elsewhere, copy `geotalk.config.example.json` to `geotalk.config.json` and set `claudePath` or `codexPath`. A path set there is used as is, and geotalk doesn't search anywhere else. The Store app's folder changes with each update, so a path inside it will stop working after the next one.
 
 ### Signing in the agents
 
@@ -69,7 +74,7 @@ The exact flags are recorded in every log.
 | `src/server.ts` | Local HTTP server, JSON API and live updates (Server-Sent Events) |
 | `src/config.ts`, `src/log.ts` | Finding the CLIs; the append-only log |
 | `public/` | The board page (plain HTML/CSS/JS) |
-| `test/` | `npm test`: engine tests with fake agents, parser tests with real output shapes |
+| `test/` | `npm test`: engine tests with fake agents, parser tests with real output shapes, Codex-finding tests with made-up paths and versions |
 
 The TypeScript runs directly on Node 24, which strips the types. Nothing is compiled, and types aren't checked unless you add TypeScript yourself (`npm i -D typescript @types/node`, then `npx tsc`).
 

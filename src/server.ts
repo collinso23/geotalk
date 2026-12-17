@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { basename, extname, join } from 'node:path';
 import { CLAUDE_TALK_ONLY_ARGS, CODEX_TALK_ONLY_ARGS, ClaudeAgent, CodexAgent, EchoAgent, type Agent, type AgentKind } from './agents.ts';
 import { Conversation, type Hooks, type Settings, type Slot, type SlotSettings } from './board.ts';
-import { describeAgents, loadConfig, PROJECT_ROOT } from './config.ts';
+import { CODEX_FROM, describeAgents, loadConfig, PROJECT_ROOT } from './config.ts';
 import { JsonlLog, readLog } from './log.ts';
 
 const config = loadConfig();
@@ -270,7 +270,13 @@ const loadedCount = loadSavedConversations();
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`GeoTalk board: http://127.0.0.1:${config.port}`);
   for (const a of agentInfo.filter((x) => x.kind !== 'echo')) {
-    console.log(`  ${a.label}: ${a.available ? `${a.version} (${a.path})` : 'not found'}`);
+    const from = a.from ? `, from ${a.from}` : '';
+    console.log(`  ${a.label}: ${a.available ? `${a.version} (${a.path}${from})` : a.path ? `did not run (${a.path}${from})` : 'not found'}`);
+    if (a.kind !== 'codex') continue;
+    // The other copies the search found, so an old build left behind is easy to spot.
+    for (const c of config.codexSearch.candidates.filter((x) => x !== config.codexSearch.chosen)) {
+      console.log(`    Not used: ${c.version ?? 'did not run'} (${c.path}, from ${CODEX_FROM[c.source]})`);
+    }
   }
   console.log(`  Logs: ${config.runsDir} (${loadedCount} saved conversation(s) loaded)`);
 });
