@@ -227,7 +227,8 @@ export function parseClaudeOutput(lines: string[], code: number | null, stderr: 
 
 // ---------------------------------------------------------------------------
 // Codex: `codex exec --json`, read-only sandbox, web search and tool features
-// off. First turn starts a thread; later turns use `codex exec resume <id>`.
+// off, and the user's config.toml not loaded. First turn starts a thread;
+// later turns use `codex exec resume <id>`.
 
 const CODEX_FEATURES_OFF = [
   'shell_tool',
@@ -243,10 +244,30 @@ const CODEX_FEATURES_OFF = [
   'goals',
 ];
 
-/** Config overrides that make Codex as close to talk-only as it allows. Recorded in every run log. */
+/**
+ * Flags that make Codex as close to talk-only as it allows. Recorded in every run log.
+ *
+ * `--ignore-user-config` skips `%USERPROFILE%\.codex\config.toml`; sign-in still works.
+ * That file is where the Codex desktop app adds its tool servers (a JavaScript
+ * runner, `node_repl`) and plugins (browser, computer use), and the feature
+ * switches below don't turn those off. It also holds your default model, so a
+ * blank model means Codex's built-in default here, not the one in that file.
+ *
+ * `agents.enabled=false` removes the subagent tools (spawn_agent and the rest),
+ * which recent models get regardless of the feature switches.
+ *
+ * What Codex 0.178 still gives the model, because its model catalog decides it:
+ * `exec`, a JavaScript runner in an isolated V8 with no files or network, which
+ * can call apply_patch (refused in the read-only sandbox), the clock and
+ * ask-the-user tools. To list them without a model call: `codex debug prompt-input`
+ * with these -c flags and CODEX_HOME set to an empty folder (that command doesn't
+ * take --ignore-user-config).
+ */
 export const CODEX_TALK_ONLY_ARGS = [
+  '--ignore-user-config',
   '-c', 'sandbox_mode="read-only"',
   '-c', 'web_search="disabled"',
+  '-c', 'agents.enabled=false',
   ...CODEX_FEATURES_OFF.flatMap((f) => ['-c', `features.${f}=false`]),
 ];
 

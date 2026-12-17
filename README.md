@@ -61,9 +61,12 @@ What isn't visible: each CLI adds its own system prompt, tool definitions, and y
 
 The agents run in empty scratch folders under your temp directory, with tools turned off as far as each CLI allows:
 - **Claude Code:** `--tools ""` (no built-in tools) and `--strict-mcp-config` (no MCP servers).
-- **Codex:** read-only sandbox, web search off, and its shell, browser, computer-use, image, plugin and multi-agent features turned off through `-c` overrides.
+- **Codex:**
+  - Your Codex settings file (`%USERPROFILE%\.codex\config.toml`) isn't loaded (`--ignore-user-config`). That's where the Codex desktop app adds its tool servers and plugins, such as a JavaScript runner (`node_repl`), the browser and computer use. Your sign-in still works. Your default model is also set in that file, so leaving the model blank here gives Codex's own default.
+  - Read-only sandbox, web search off, subagents off (`agents.enabled=false`), and the shell, browser, computer-use, image and plugin features off, all through `-c` overrides.
+  - **What Codex still has (0.178):** newer Codex models always get a JavaScript tool (`exec`), and no setting removes it. It runs in an isolated engine with no file or network access. From it, Codex can call a file-editing tool (refused by the read-only sandbox), a clock, and ask-the-user tools that have nobody to ask in a headless run. Checked on 2026-12-17 with two real turns: the file edit was refused, and no subagent could be started.
 
-The exact flags are recorded in every log.
+The exact flags are recorded in every log. Agent updates can change which tools an agent gets, so check this again after a major Codex or Claude Code update.
 
 ## Code
 

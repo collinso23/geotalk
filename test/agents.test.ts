@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AbortedError, AgentError, parseClaudeOutput, parseCodexOutput, runProcess } from '../src/agents.ts';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AbortedError, AgentError, CodexAgent, parseClaudeOutput, parseCodexOutput, runProcess } from '../src/agents.ts';
 
 // Shapes copied from real headless runs on 2026-12-09 (trimmed).
 const claudeOk = [
@@ -86,4 +89,17 @@ test('runProcess reports a missing executable', async () => {
     runProcess('C:/definitely/not/here.exe', [], '', process.cwd(), new AbortController().signal, 5_000),
     (err: unknown) => err instanceof AgentError && /Could not start/.test(err.message),
   );
+});
+
+test('Codex runs without the user config.toml and subagents, on the first turn and on resume', async () => {
+  // Node stands in for codex.exe: it fails at once, and the error carries the argv that was used.
+  const cwd = mkdtempSync(join(tmpdir(), 'geotalk-argv-'));
+  for (const threadId of [undefined, 'thread-1']) {
+    const agent = new CodexAgent(node, cwd, '', 10_000, threadId);
+    const err = await agent.send('hi', new AbortController().signal).catch((e: unknown) => e);
+    assert.ok(err instanceof AgentError);
+    assert.ok(err.detail.argv.includes('--ignore-user-config'));
+    assert.ok(err.detail.argv.includes('agents.enabled=false'));
+    assert.deepEqual(err.detail.argv.slice(0, threadId ? 3 : 1), threadId ? ['exec', 'resume', threadId] : ['exec']);
+  }
 });
