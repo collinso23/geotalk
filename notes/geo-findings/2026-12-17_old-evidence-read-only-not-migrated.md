@@ -1,0 +1,6 @@
+# Keeping old logs as read-only evidence instead of migrating them
+
+- **Date:** 2026-12-17
+- **Source:** discussion on 2026-12-17 while planning Stage 1, and the Stage 1 change to rule 1 in [build order v1](../2026-12-17_build-order-draft-v1.md).
+- **What happened:** Stage 1 changed the log's shape (rooms, participants, reads). The first plan translated every old format into the live engine, so old conversations could be continued. That meant translation code per format, files that mix two formats, and tests for both, all growing with each later change. Instead, each log now records its format on its first line. Only current-format logs are continued. Older ones open in a small viewer that pulls out any line carrying message text and shows the raw lines, and it never writes. The 9 saved conversations open that way, byte-for-byte unchanged.
+- **Why it might matter for Geo:** Geo freezes experiment evidence and keeps compact state with pointers to records. When a record format is still changing, it may be cheaper and safer to freeze old records and read them generically than to keep them live through migrations. A migration rewrites, or at least reinterprets, the evidence. A version mark on the first line plus a generic reader keeps it readable without either.

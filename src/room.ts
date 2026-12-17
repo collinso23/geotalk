@@ -1,0 +1,285 @@
+// Room data: who is in a room, what has been posted, who may see each entry,
+// and how far each participant has read. No agents run here (see board.ts).
+//
+// Every change is written to the room's append-only log, and Room.apply
+// rebuilds the same state from those lines.
+
+import type { AgentKind, Usage } from './agents.ts';
+
+/**
+ * The log format this code writes and can continue. A room log's first line
+ * is `room.created` with this number; logs in any other format (including
+ * format 1, which had no number) are shown read-only (see archive.ts).
+ */
+export const LOG_FORMAT = 2;
+
+/** You, the person at the page. Every room has you as a participant. */
+export const YOU = 'you';
+
+export type Who = 'claude' | 'codex' | 'you' | 'echo';
+/** How a participant is connected: page = you; app = a standalone app (Stage 2); geotalk = run by geotalk; fake = echo or a test fake. */
+export type Via = 'page' | 'app' | 'geotalk' | 'fake';
+/** room = everyone in the room; private = only its author (and you). */
+export type Visibility = 'room' | 'private';
+/** What geotalk saw (rule 4): the full output stream, the final reply only, or only what was posted. */
+export type Observed = 'stream' | 'reply' | 'post';
+
+export const WHO: readonly Who[] = ['claude', 'codex', 'you', 'echo'];
+export const VIA: readonly Via[] = ['page', 'app', 'geotalk', 'fake'];
+export const VISIBILITY: readonly Visibility[] = ['room', 'private'];
+
+export interface EventLog {
+  write(type: string, data: Record<string, unknown>): void;
+}
+
+/** One line of a log, as written by EventLog.write. */
+export type LoggedEvent = { type: string; at?: string } & Record<string, any>;
+
+/** Set on participants geotalk runs: which agent, and how it was started. */
+export interface AgentRecord {
+  kind: AgentKind;
+  /** Blank means the CLI's default model. */
+  model: string;
+  /** Sent once, at the top of the agent's first input. */
+  brief: string;
+  path?: string | null;
+  version?: string | null;
+  talkOnlyArgs?: string[];
+  workDir?: string;
+}
+
+export interface Participant {
+  id: string;
+  who: Who;
+  via: Via;
+  /** Shown on the page and used as the sender label in agents' inputs. A subagent's label starts with its parent's. */
+  label: string;
+  parent?: string;
+  joinedAt: string;
+  /** Present exactly when geotalk runs this participant. */
+  agent?: AgentRecord;
+}
+
+export interface Entry {
+  seq: number;
+  author: string;
+  visibility: Visibility;
+  observed: Observed;
+  text: string;
+  at: string;
+  /** Replies from agents geotalk runs: */
+  turn?: number;
+  input?: string;
+  usage?: Usage;
+  model?: string;
+  durationMs?: number;
+  argv?: string[];
+}
+
+export interface JoinSpec {
+  id?: string;
+  label?: string;
+  who: Who;
+  via: Via;
+  parent?: string;
+  agent?: AgentRecord;
+}
+
+/** invalid → 400, missing → 404, conflict → 409 at the HTTP layer. */
+export class RoomError extends Error {
+  readonly code: 'invalid' | 'missing' | 'conflict';
+  constructor(code: 'invalid' | 'missing' | 'conflict', message: string) {
+    super(message);
+    this.name = 'RoomError';
+    this.code = code;
+  }
+}
+
+export const MAX_TEXT = 50_000;
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+
+/** Validates a post's text: trimmed, not empty, not too long. */
+export function checkText(text: unknown): string {
+  if (typeof text !== 'string') throw new RoomError('invalid', 'The message must be text.');
+  const body = text.trim();
+  if (!body) throw new RoomError('invalid', 'The message is empty.');
+  if (body.length > MAX_TEXT) throw new RoomError('invalid', `The message is too long (max ${MAX_TEXT} characters).`);
+  return body;
+}
+
+function slug(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
+}
+
+/** The first line of the first post by you, shortened: a room's title when none was given. */
+export function titleFrom(text: string): string {
+  const line = text.trim().split(/\r?\n/)[0] ?? '';
+  return line.length > 60 ? `${line.slice(0, 59)}…` : line;
+}
+
+export class Room {
+  readonly id: string;
+  title: string;
+  createdAt: string;
+  /** True when rebuilt from its log after a server restart. */
+  restored = false;
+  readonly participants: Participant[] = [];
+  readonly entries: Entry[] = [];
+  /** Per participant: the seq of the last entry it has read (0 = none). */
+  readonly readUpTo: Record<string, number> = {};
+  readonly lastReadAt: Record<string, string> = {};
+  private readonly log: EventLog;
+
+  constructor(id: string, log: EventLog, init: { title?: string; createdAt?: string } = {}) {
+    this.id = id;
+    this.log = log;
+    this.title = init.title ?? '';
+    this.createdAt = init.createdAt ?? new Date().toISOString();
+  }
+
+  participant(id: string): Participant | undefined {
+    return this.participants.find((p) => p.id === id);
+  }
+
+  require(id: unknown): Participant {
+    const p = typeof id === 'string' ? this.participant(id) : undefined;
+    if (!p) throw new RoomError('missing', `No participant "${String(id)}" in this room.`);
+    return p;
+  }
+
+  labelOf(id: string): string {
+    return this.participant(id)?.label ?? id;
+  }
+
+  /** The id a join with this spec would get. Throws if a given id is malformed or taken. */
+  resolveId(spec: Pick<JoinSpec, 'id' | 'label' | 'parent' | 'agent'>): string {
+    if (spec.id !== undefined) {
+      if (typeof spec.id !== 'string' || !ID_PATTERN.test(spec.id)) {
+        throw new RoomError('invalid', 'An id is 1 to 40 letters, digits, dots, dashes or underscores, starting with a letter or digit.');
+      }
+      if (this.participant(spec.id)) throw new RoomError('conflict', `"${spec.id}" is already in this room.`);
+      return spec.id;
+    }
+    const free = (base: string) => {
+      if (!this.participant(base)) return base;
+      for (let n = 2; ; n++) if (!this.participant(`${base}-${n}`)) return `${base}-${n}`;
+    };
+    if (spec.parent) return free(`${spec.parent}.${slug(spec.label ?? '') || 'sub'}`);
+    if (spec.agent) {
+      for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (!this.participant(letter)) return letter;
+      return free('agent');
+    }
+    const base = slug(spec.label ?? '');
+    if (!base) throw new RoomError('invalid', 'Give the participant a label.');
+    return free(base);
+  }
+
+  /** Adds a participant. Its read marker starts at 0, so it gets the history on its first read. */
+  join(spec: JoinSpec): Participant {
+    if (!WHO.includes(spec.who)) throw new RoomError('invalid', `"who" must be one of: ${WHO.join(', ')}.`);
+    if (!VIA.includes(spec.via)) throw new RoomError('invalid', `"via" must be one of: ${VIA.join(', ')}.`);
+    if (spec.label !== undefined && typeof spec.label !== 'string') throw new RoomError('invalid', 'The label must be text.');
+    const own = (spec.label ?? '').trim();
+    if (own.length > 60) throw new RoomError('invalid', 'The label is too long (max 60 characters).');
+    const parent = spec.parent === undefined || spec.parent === '' ? undefined : this.require(spec.parent);
+    const id = this.resolveId({ ...spec, label: own, parent: parent?.id });
+    let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent ? `Agent ${id}` : id);
+    if (parent) label = `${parent.label} › ${label}`;
+    const participant: Participant = { id, who: spec.who, via: spec.via, label, joinedAt: new Date().toISOString() };
+    if (parent) participant.parent = parent.id;
+    if (spec.agent) participant.agent = spec.agent;
+    this.participants.push(participant);
+    this.readUpTo[id] = 0;
+    this.log.write('participant.joined', { participant });
+    return participant;
+  }
+
+  /** Adds an entry. Text checks for posts from outside are in checkText; agent replies are kept exactly as received. */
+  post(author: string, text: string, options: { visibility?: Visibility; observed: Observed; extra?: Partial<Entry> }): Entry {
+    this.require(author);
+    const visibility = options.visibility ?? 'room';
+    if (!VISIBILITY.includes(visibility)) throw new RoomError('invalid', `"visibility" must be "room" or "private".`);
+    const entry: Entry = {
+      seq: this.entries.length + 1,
+      author,
+      visibility,
+      observed: options.observed,
+      text,
+      at: new Date().toISOString(),
+      ...options.extra,
+    };
+    this.entries.push(entry);
+    this.noteTitle(entry);
+    this.log.write('entry.posted', { entry });
+    return entry;
+  }
+
+  /** Room entries, the reader's own private entries, and everything for you. */
+  canSee(reader: string, entry: Entry): boolean {
+    return entry.visibility === 'room' || entry.author === reader || reader === YOU;
+  }
+
+  /** What `reader` hasn't read yet, up to seq `upTo`: entries it may see and didn't write. Writes nothing. */
+  unread(reader: string, upTo = this.entries.length): Entry[] {
+    const from = this.readUpTo[reader] ?? 0;
+    return this.entries.slice(from, Math.max(from, upTo)).filter((e) => e.author !== reader && this.canSee(reader, e));
+  }
+
+  /**
+   * Returns what's new to `reader`, moves its marker to `upTo` (never backwards),
+   * and logs the read with the exact entries returned, even when there are none.
+   */
+  read(reader: string, options: { by: 'route' | 'turn'; upTo?: number; turn?: number }): Entry[] {
+    this.require(reader);
+    const from = this.readUpTo[reader] ?? 0;
+    const to = Math.max(from, Math.min(options.upTo ?? this.entries.length, this.entries.length));
+    const entries = this.unread(reader, to);
+    this.readUpTo[reader] = to;
+    this.lastReadAt[reader] = new Date().toISOString();
+    this.log.write('read', {
+      participant: reader,
+      from,
+      to,
+      seqs: entries.map((e) => e.seq),
+      by: options.by,
+      ...(options.turn !== undefined ? { turn: options.turn } : {}),
+    });
+    return entries;
+  }
+
+  /** Applies one room line from a log. Returns false for lines that aren't room lines (or are malformed). */
+  apply(e: LoggedEvent): boolean {
+    switch (e.type) {
+      case 'room.created':
+        if (typeof e.title === 'string' && e.title) this.title = e.title;
+        if (typeof e.at === 'string') this.createdAt = e.at;
+        return true;
+      case 'participant.joined': {
+        const p = e.participant as Participant | undefined;
+        if (!p || typeof p.id !== 'string' || this.participant(p.id)) return false;
+        this.participants.push(p);
+        this.readUpTo[p.id] ??= 0;
+        return true;
+      }
+      case 'entry.posted': {
+        const entry = e.entry as Entry | undefined;
+        if (!entry || typeof entry.text !== 'string') return false;
+        this.entries.push(entry);
+        this.noteTitle(entry);
+        return true;
+      }
+      case 'read': {
+        if (typeof e.participant !== 'string' || typeof e.to !== 'number') return false;
+        this.readUpTo[e.participant] = Math.max(this.readUpTo[e.participant] ?? 0, e.to);
+        if (typeof e.at === 'string') this.lastReadAt[e.participant] = e.at;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  private noteTitle(entry: Entry): void {
+    if (!this.title && entry.author === YOU) this.title = titleFrom(entry.text);
+  }
+}

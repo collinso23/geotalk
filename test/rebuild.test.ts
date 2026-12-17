@@ -1,0 +1,173 @@
+// Rebuilding rooms from their logs after a server restart (current format only;
+// older formats open read-only, see archive.test.ts).
+
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { BoardRoom, type Hooks } from '../src/board.ts';
+import { JsonlLog, readLog } from '../src/log.ts';
+import { YOU, type LoggedEvent } from '../src/room.ts';
+import { FakeAgent, setup, until, type Recorded } from './helpers.ts';
+
+/** Turns recorded events into log lines as they'd be read back from disk, then restores with fresh fake agents. */
+function restoreFrom(recorded: Recorded[]) {
+  const logged: LoggedEvent[] = JSON.parse(
+    JSON.stringify(recorded.map((e, i) => ({ at: `2026-12-17T00:00:${String(i).padStart(2, '0')}.000Z`, type: e.type, ...e.data }))),
+  );
+  const agents: Record<string, FakeAgent> = {};
+  const made: { id: string; sessionId?: string }[] = [];
+  const written: Recorded[] = [];
+  const b = BoardRoom.restore('t1', logged, {
+    log: { write: (type, data) => written.push({ type, data }) },
+    onChange: () => {},
+    makeAgent: (p, sessionId) => {
+      made.push({ id: p.id, sessionId });
+      return (agents[p.id] ??= new FakeAgent(`${p.id}2`));
+    },
+    maxTurnLimit: 30,
+  });
+  return { b, agents, made, written };
+}
+
+test('a finished room is rebuilt from its log without writing to it', async () => {
+  const { b, events } = setup({ turnLimit: 2 });
+  b.post(YOU, 'Opening');
+  await b.settled();
+  b.setTurnLimit(3);
+  b.post(YOU, 'Follow-up question');
+
+  const r = restoreFrom(events);
+  assert.equal(r.b.restored, true);
+  assert.equal(r.b.status, 'finished');
+  assert.equal(r.b.turnsUsed, 2);
+  assert.equal(r.b.pickNext(), 'A');
+  assert.equal(r.b.settings.turnLimit, 3);
+  assert.equal(r.b.room.createdAt, '2026-12-17T00:00:00.000Z');
+  assert.equal(r.b.room.title, 'Opening');
+  assert.deepEqual(r.b.room.entries, JSON.parse(JSON.stringify(b.room.entries)));
+  assert.deepEqual(r.b.room.readUpTo, b.room.readUpTo);
+  assert.equal(r.written.length, 0);
+});
+
+test('a rebuilt room resumes where it left off, in the same agent sessions', async () => {
+  const { b, events } = setup({ turnLimit: 2 });
+  b.post(YOU, 'Opening');
+  await b.settled();
+  b.post(YOU, 'Follow-up question');
+
+  const r = restoreFrom(events);
+  r.b.resume(4);
+  await r.b.settled();
+  assert.equal(r.b.status, 'finished');
+  // Already introduced, so no label line; only what's new since each agent's last turn.
+  assert.equal(r.agents.A.inputs[0], '[Agent B]\nB reply 1\n\n[Mediator]\nFollow-up question');
+  assert.equal(r.agents.B.inputs[0], '[Mediator]\nFollow-up question\n\n[Agent A]\nA2 reply 1');
+  assert.deepEqual(r.made, [
+    { id: 'A', sessionId: 'A-session' },
+    { id: 'B', sessionId: 'B-session' },
+  ]);
+  assert.equal(r.written[0].type, 'room.reopened');
+  assert.equal(r.written.filter((e) => e.type === 'room.reopened').length, 1);
+});
+
+test('a room cut off mid-reply comes back paused and retries that reply', async () => {
+  const { b, agents, events } = setup();
+  agents.B.hold = true;
+  b.post(YOU, 'Opening');
+  await until(() => agents.B.waiting);
+  const snapshot = [...events]; // the log as it stood when the server "died"
+
+  const r = restoreFrom(snapshot);
+  assert.equal(r.b.status, 'paused');
+  assert.match(r.b.statusReason, /server stopped/);
+  assert.equal(r.b.pickNext(), 'B');
+  r.b.resume();
+  await until(() => r.agents.B?.inputs.length === 1);
+  r.b.stop();
+  await r.b.settled();
+  assert.equal(r.agents.B.inputs[0], agents.B.inputs[0]);
+  assert.equal(r.made[0].sessionId, undefined, 'B never finished a turn, so it starts a new session');
+
+  b.stop();
+  await b.settled();
+});
+
+test('a failed room keeps its error when rebuilt', async () => {
+  const { b, agents, events } = setup();
+  agents.A.failOn = 1;
+  b.post(YOU, 'Opening');
+  await b.settled();
+  const r = restoreFrom(events);
+  assert.equal(r.b.status, 'failed');
+  assert.match(r.b.lastError, /A broke/);
+
+  b.resume();
+  await b.settled();
+  assert.equal(b.lastError, '');
+  assert.equal(restoreFrom(events).b.lastError, '', 'an error cleared by resuming stays cleared after a rebuild');
+});
+
+/** Comparable state: what the page shows, minus timestamps the log records a moment apart. */
+function state(b: BoardRoom) {
+  const s = JSON.parse(JSON.stringify(b.snapshot()));
+  delete s.restored;
+  delete s.createdAt;
+  for (const p of s.participants) delete p.lastReadAt;
+  return s;
+}
+
+test('rooms of every shape are rebuilt from their own log files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'geotalk-test-'));
+  const shapes: Record<string, (b: BoardRoom) => Promise<void>> = {
+    'no agents': async (b) => {
+      b.join({ who: 'codex', via: 'app', id: 'codex', label: 'Codex app' });
+      b.post(YOU, 'Plan');
+      b.post('codex', 'private', 'private');
+      b.readAs('codex');
+    },
+    'one agent': async (b) => {
+      b.join({ kind: 'echo' });
+      b.post(YOU, 'Hi');
+      await b.settled();
+    },
+    'two agents and a guest': async (b) => {
+      b.join({ kind: 'echo' });
+      b.join({ kind: 'echo' });
+      b.join({ who: 'claude', via: 'fake', label: 'Watcher' });
+      b.post(YOU, 'Debate');
+      await b.settled();
+      b.readAs('watcher');
+    },
+    'three agents and a subagent': async (b) => {
+      for (let i = 0; i < 3; i++) b.join({ kind: 'echo' });
+      b.join({ kind: 'echo', parent: 'B', label: 'b' });
+      b.post(YOU, 'Go');
+      await b.settled();
+    },
+  };
+  for (const [name, act] of Object.entries(shapes)) {
+    const file = join(dir, `${name.replace(/\W+/g, '-')}.jsonl`);
+    const hooks = (log: JsonlLog): Hooks => ({ log, onChange: () => {}, makeAgent: (p) => new FakeAgent(p.id), maxTurnLimit: 30 });
+    const b = BoardRoom.create(name, { settings: { turnLimit: 6, announceLabels: true } }, hooks(new JsonlLog(file)));
+    await act(b);
+    const { events, skipped } = readLog(file);
+    assert.equal(skipped, 0);
+    const r = BoardRoom.restore(name, events, hooks(new JsonlLog(file)));
+    assert.deepEqual(state(r), state(b), name);
+    assert.equal(readLog(file).events.length, events.length, `${name}: rebuilding wrote nothing`);
+  }
+});
+
+test('lines of an unknown type are ignored, and other formats are refused', async () => {
+  const { b, events } = setup({ turnLimit: 1 });
+  b.post(YOU, 'Opening');
+  await b.settled();
+  const r = restoreFrom([...events, { type: 'something.from.later', data: { x: 1 } }]);
+  assert.equal(r.b.status, 'finished');
+
+  const future = events.map((e, i) => (i === 0 ? { ...e, data: { ...e.data, format: 3 } } : e));
+  assert.throws(() => restoreFrom(future), /Not a format-2 room log/);
+  assert.throws(() => restoreFrom([{ type: 'conversation.created', data: { id: 'x' } }]), /Not a format-2 room log/);
+});

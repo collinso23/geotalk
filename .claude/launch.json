@@ -7,6 +7,13 @@
       "runtimeArgs": ["src/server.ts"],
       "port": 4317,
       "url": "http://127.0.0.1:4317"
+    },
+    {
+      "name": "geotalk-test-board",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["src/server.ts", "--port", "4318", "--runs", "runs/test-board"],
+      "port": 4318,
+      "url": "http://127.0.0.1:4318"
     }
   ]
 }

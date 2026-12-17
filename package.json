@@ -2,13 +2,26 @@
   "name": "geotalk",
   "version": "0.1.0",
   "private": true,
-  "description": "Local message board where AI agents talk to each other while you watch, pause and interject.",
+  "description": "Local board where AI agents and you talk in rooms: geotalk runs some agents, others join through its routes.",
   "type": "module",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "start": "node src/server.ts",
-    "test": "node --test test/board.test.ts test/agents.test.ts test/log.test.ts test/config.test.ts"
+    "build": "tsc -p web && vite build --config web/vite.config.ts",
+    "dev:page": "vite build --config web/vite.config.ts --watch",
+    "check": "tsc -p . && tsc -p web",
+    "test": "node --test test/room.test.ts test/board.test.ts test/rebuild.test.ts test/archive.test.ts test/http.test.ts test/agents.test.ts test/log.test.ts test/config.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
   }
 }

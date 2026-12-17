@@ -1,90 +1,28 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { AbortedError, AgentError, type Agent, type TurnResult } from '../src/agents.ts';
-import { Conversation, type LoggedEvent, type Settings, type Slot } from '../src/board.ts';
+import { BoardRoom } from '../src/board.ts';
+import { YOU } from '../src/room.ts';
+import { setup, until } from './helpers.ts';
 
-/** A scripted agent: replies "<name> reply <n>", or waits until released when `hold` is set. */
-class FakeAgent implements Agent {
-  readonly kind = 'echo' as const;
-  readonly name: string;
-  inputs: string[] = [];
-  hold = false;
-  failOn = 0;
-  private release: (() => void) | null = null;
+const authors = (b: BoardRoom) => b.room.entries.map((e) => e.author);
 
-  constructor(name: string) {
-    this.name = name;
-  }
+// ---- today's two-agent conversation, as a room with you, A and B ------------------
 
-  send(input: string, signal: AbortSignal): Promise<TurnResult> {
-    this.inputs.push(input);
-    const n = this.inputs.length;
-    return new Promise((resolve, reject) => {
-      const finish = () => {
-        if (this.failOn === n) {
-          reject(new AgentError(`${this.name} broke`, { argv: [], rawLines: [], stderr: 'boom', durationMs: 1 }));
-        } else {
-          resolve({ text: `${this.name} reply ${n}`, sessionId: `${this.name}-session`, argv: ['x'], rawLines: [], stderr: '', durationMs: 1 });
-        }
-      };
-      signal.addEventListener('abort', () => reject(new AbortedError()), { once: true });
-      if (this.hold) this.release = finish;
-      else setImmediate(finish);
-    });
-  }
-
-  /** Finish a held turn. */
-  finish(): void {
-    const r = this.release;
-    this.release = null;
-    r?.();
-  }
-
-  get waiting(): boolean {
-    return this.release !== null;
-  }
-}
-
-function setup(overrides: Partial<Settings> = {}) {
-  const agents: Record<Slot, FakeAgent> = { A: new FakeAgent('A'), B: new FakeAgent('B') };
-  const events: { type: string; data: Record<string, unknown> }[] = [];
-  const settings: Settings = {
-    slots: { A: { kind: 'echo', model: '', brief: '' }, B: { kind: 'echo', model: '', brief: '' } },
-    firstSpeaker: 'A',
-    turnLimit: 4,
-    announceLabels: true,
-    ...overrides,
-  };
-  const c = new Conversation('t1', settings, {
-    log: { write: (type, data) => events.push({ type, data }) },
-    onChange: () => {},
-    makeAgent: (slot) => agents[slot],
-    maxTurnLimit: 30,
-  });
-  return { c, agents, events };
-}
-
-const tick = () => new Promise((r) => setImmediate(r));
-async function until(cond: () => boolean): Promise<void> {
-  for (let i = 0; i < 200 && !cond(); i++) await tick();
-  assert.ok(cond(), 'condition never became true');
-}
-
-test('agents alternate and the conversation finishes at the turn limit', async () => {
-  const { c, agents } = setup();
-  c.start('Debate: tabs or spaces?');
-  await c.settled();
-  assert.equal(c.status, 'finished');
-  assert.equal(c.turnsUsed, 4);
-  assert.deepEqual(c.messages.map((m) => m.author), ['mediator', 'A', 'B', 'A', 'B']);
+test('agents alternate and the room finishes at the turn limit', async () => {
+  const { b, agents } = setup();
+  b.post(YOU, 'Debate: tabs or spaces?');
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  assert.equal(b.turnsUsed, 4);
+  assert.deepEqual(authors(b), ['you', 'A', 'B', 'A', 'B']);
   assert.equal(agents.A.inputs.length, 2);
   assert.equal(agents.B.inputs.length, 2);
 });
 
 test('each agent gets only what is new to it, with sender labels', async () => {
-  const { c, agents } = setup();
-  c.start('Opening topic');
-  await c.settled();
+  const { b, agents } = setup();
+  b.post(YOU, 'Opening topic');
+  await b.settled();
   assert.equal(agents.A.inputs[0], 'You are Agent A. Each message below is labeled with its sender.\n\n[Mediator]\nOpening topic');
   assert.equal(
     agents.B.inputs[0],
@@ -95,106 +33,105 @@ test('each agent gets only what is new to it, with sender labels', async () => {
 });
 
 test('labels can be turned off and a brief is sent once, first', async () => {
-  const { c, agents } = setup({
-    announceLabels: false,
-    turnLimit: 3,
-    slots: { A: { kind: 'echo', model: '', brief: 'Argue for tabs.' }, B: { kind: 'echo', model: '', brief: '' } },
-  });
-  c.start('Go');
-  await c.settled();
+  const { b, agents } = setup({ announceLabels: false, turnLimit: 3, briefs: { A: 'Argue for tabs.' } });
+  b.post(YOU, 'Go');
+  await b.settled();
   assert.equal(agents.A.inputs[0], 'Argue for tabs.\n\n[Mediator]\nGo');
   assert.equal(agents.B.inputs[0], '[Mediator]\nGo\n\n[Agent A]\nA reply 1');
   assert.equal(agents.A.inputs[1], '[Agent B]\nB reply 1');
 });
 
-test('B can speak first', async () => {
-  const { c } = setup({ firstSpeaker: 'B', turnLimit: 2 });
-  c.start('Go');
-  await c.settled();
-  assert.deepEqual(c.messages.map((m) => m.author), ['mediator', 'B', 'A']);
+test('the first agent listed speaks first', async () => {
+  const { b } = setup({ order: ['B', 'A'], turnLimit: 2 });
+  b.post(YOU, 'Go');
+  await b.settled();
+  assert.deepEqual(authors(b), ['you', 'B', 'A']);
 });
 
-test('pause waits for the current reply, then the mediator can post and the next agent answers', async () => {
-  const { c, agents } = setup({ turnLimit: 6 });
+test('pause waits for the current reply, then you can post and the next agent answers', async () => {
+  const { b, agents } = setup({ turnLimit: 6 });
   agents.A.hold = true;
-  c.start('Opening');
+  b.post(YOU, 'Opening');
   await until(() => agents.A.waiting);
-  c.pause();
-  assert.equal(c.status, 'pausing');
-  assert.throws(() => c.interject('too early'), /Wait for the pause/);
+  b.pause();
+  assert.equal(b.status, 'pausing');
+  assert.throws(() => b.post(YOU, 'too early'), /Wait for the pause/);
   agents.A.finish();
-  await c.settled();
-  assert.equal(c.status, 'paused');
-  assert.equal(c.turnsUsed, 1);
-  assert.equal(c.nextSpeaker, 'B');
+  await b.settled();
+  assert.equal(b.status, 'paused');
+  assert.equal(b.turnsUsed, 1);
+  assert.equal(b.pickNext(), 'B');
 
-  c.interject('Mediator question: what about Go?');
+  b.post(YOU, 'Mediator question: what about Go?');
+  assert.equal(b.status, 'paused', 'posting while paused does not resume');
   agents.B.hold = true;
-  c.resume();
+  b.resume();
   await until(() => agents.B.waiting);
-  c.pause();
+  b.pause();
   agents.B.finish();
-  await c.settled();
-  assert.equal(c.status, 'paused');
+  await b.settled();
+  assert.equal(b.status, 'paused');
   assert.equal(
     agents.B.inputs[0],
     'You are Agent B. Each message below is labeled with its sender.\n\n[Mediator]\nOpening\n\n[Agent A]\nA reply 1\n\n[Mediator]\nMediator question: what about Go?',
   );
-  assert.deepEqual(c.messages.map((m) => m.author), ['mediator', 'A', 'mediator', 'B']);
+  assert.deepEqual(authors(b), ['you', 'A', 'you', 'B']);
 });
 
-test('posting is refused while running', async () => {
-  const { c, agents } = setup();
+test('you cannot post while agents are replying', async () => {
+  const { b, agents } = setup();
   agents.A.hold = true;
-  c.start('Opening');
+  b.post(YOU, 'Opening');
   await until(() => agents.A.waiting);
-  assert.throws(() => c.interject('hi'), /Pause the conversation/);
-  c.stop();
-  await c.settled();
+  assert.throws(() => b.post(YOU, 'hi'), /Pause the room/);
+  b.stop();
+  await b.settled();
 });
 
-test('stop cuts off the reply in progress and ends the conversation', async () => {
-  const { c, agents, events } = setup();
+test('stop cuts off the reply in progress and ends the room', async () => {
+  const { b, agents, events } = setup();
   agents.A.hold = true;
-  c.start('Opening');
+  b.post(YOU, 'Opening');
   await until(() => agents.A.waiting);
-  c.stop();
-  await c.settled();
-  assert.equal(c.status, 'stopped');
-  assert.equal(c.turnsUsed, 0);
+  b.stop();
+  await b.settled();
+  assert.equal(b.status, 'stopped');
+  assert.equal(b.turnsUsed, 0);
   assert.ok(events.some((e) => e.type === 'turn.aborted'));
-  assert.throws(() => c.resume(), /Can't resume while stopped/);
+  assert.throws(() => b.resume(), /Can't resume while stopped/);
+  assert.throws(() => b.post(YOU, 'hello?'), /stopped/);
 });
 
 test('a failed turn can be retried with the same input', async () => {
-  const { c, agents, events } = setup();
+  const { b, agents, events } = setup();
   agents.B.failOn = 1;
-  c.start('Opening');
-  await c.settled();
-  assert.equal(c.status, 'failed');
-  assert.match(c.lastError, /B broke/);
-  assert.equal(c.nextSpeaker, 'B');
-  const failed = events.find((e) => e.type === 'turn.failed');
-  assert.equal(failed?.data.stderr, 'boom');
+  b.post(YOU, 'Opening');
+  await b.settled();
+  assert.equal(b.status, 'failed');
+  assert.match(b.lastError, /B broke/);
+  assert.match(b.statusReason, /^Agent B failed: B broke/);
+  assert.equal(b.pickNext(), 'B');
+  assert.equal(events.find((e) => e.type === 'turn.failed')?.data.stderr, 'boom');
+  assert.equal(b.room.readUpTo.B, 0, "a failed turn doesn't move the marker");
 
-  c.resume();
-  await c.settled();
-  assert.equal(c.status, 'finished');
+  b.resume();
+  await b.settled();
+  assert.equal(b.status, 'finished');
   assert.equal(agents.B.inputs[0], agents.B.inputs[1], 'retry resends the same input');
 });
 
-test('a finished conversation continues only after raising the limit', async () => {
-  const { c } = setup({ turnLimit: 2 });
-  c.start('Opening');
-  await c.settled();
-  assert.equal(c.status, 'finished');
-  c.interject('One more round each, please.');
-  assert.throws(() => c.resume(), /Raise the turn limit/);
-  c.resume(4);
-  await c.settled();
-  assert.equal(c.status, 'finished');
-  assert.equal(c.turnsUsed, 4);
-  assert.deepEqual(c.messages.map((m) => m.author), ['mediator', 'A', 'B', 'mediator', 'A', 'B']);
+test('a finished room continues only after raising the limit', async () => {
+  const { b } = setup({ turnLimit: 2 });
+  b.post(YOU, 'Opening');
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  b.post(YOU, 'One more round each, please.');
+  assert.throws(() => b.resume(), /Raise the turn limit/);
+  b.resume(4);
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  assert.equal(b.turnsUsed, 4);
+  assert.deepEqual(authors(b), ['you', 'A', 'B', 'you', 'A', 'B']);
 });
 
 test('turn limits are validated', () => {
@@ -203,118 +140,120 @@ test('turn limits are validated', () => {
   assert.throws(() => setup({ turnLimit: 2.5 }), /from 1 to 30/);
 });
 
-test('the log records the conversation in order', async () => {
-  const { c, events } = setup({ turnLimit: 1 });
-  c.start('Opening');
-  await c.settled();
+test('the log records the room in order, including each agent read', async () => {
+  const { b, events } = setup({ turnLimit: 1 });
+  b.post(YOU, 'Opening');
+  await b.settled();
   assert.deepEqual(events.map((e) => e.type), [
-    'conversation.started',
-    'message.added',
+    'room.created',
+    'participant.joined',
+    'participant.joined',
+    'participant.joined',
+    'entry.posted',
     'status',
     'turn.started',
     'turn.completed',
-    'message.added',
+    'read',
+    'entry.posted',
     'status',
   ]);
-  const started = events.find((e) => e.type === 'turn.started');
-  assert.match(String(started?.data.input), /\[Mediator\]\nOpening/);
+  assert.equal(events[0].data.format, 2);
+  assert.match(String(events.find((e) => e.type === 'turn.started')?.data.input), /\[Mediator\]\nOpening/);
+  assert.deepEqual(events.find((e) => e.type === 'read')?.data, { participant: 'A', from: 0, to: 1, seqs: [1], by: 'turn', turn: 1 });
+  const reply = events.findLast((e) => e.type === 'entry.posted')?.data.entry;
+  assert.equal(reply.author, 'A');
+  assert.equal(reply.observed, 'reply', 'echo agents: geotalk sees only the reply');
 });
 
-// ---- restoring from a log ---------------------------------------------------
+// ---- any number of participants -------------------------------------------------
 
-type Recorded = { type: string; data: Record<string, unknown> };
-
-/** Turns recorded events into log lines as they'd be read back from disk, then restores. */
-function restoreFrom(recorded: Recorded[]) {
-  const logged: LoggedEvent[] = JSON.parse(
-    JSON.stringify(recorded.map((e, i) => ({ type: e.type, at: `2026-12-09T00:00:${String(i).padStart(2, '0')}.000Z`, ...e.data }))),
+test('three agents take turns, each getting only what is new since its own last turn', async () => {
+  const { b, agents } = setup({ order: ['A', 'B', 'C'], turnLimit: 4 });
+  b.post(YOU, 'Hi all');
+  await b.settled();
+  assert.deepEqual(authors(b), ['you', 'A', 'B', 'C', 'A']);
+  assert.equal(
+    agents.C.inputs[0],
+    'You are Agent C. Each message below is labeled with its sender.\n\n[Mediator]\nHi all\n\n[Agent A]\nA reply 1\n\n[Agent B]\nB reply 1',
   );
-  const agents: Record<Slot, FakeAgent> = { A: new FakeAgent('A2'), B: new FakeAgent('B2') };
-  const made: { slot: Slot; sessionId?: string }[] = [];
-  const written: Recorded[] = [];
-  const c = Conversation.restore('t1', logged, {
-    log: { write: (type, data) => written.push({ type, data }) },
-    onChange: () => {},
-    makeAgent: (slot, _settings, sessionId) => {
-      made.push({ slot, sessionId });
-      return agents[slot];
-    },
-    maxTurnLimit: 30,
-  });
-  return { c, agents, made, written };
-}
-
-test('a finished conversation is rebuilt from its log without writing to it', async () => {
-  const { c, events } = setup({ turnLimit: 2 });
-  c.start('Opening');
-  await c.settled();
-  c.setTurnLimit(3);
-  c.interject('Follow-up question');
-
-  const r = restoreFrom(events);
-  assert.equal(r.c.restored, true);
-  assert.equal(r.c.status, 'finished');
-  assert.equal(r.c.turnsUsed, 2);
-  assert.equal(r.c.nextSpeaker, 'A');
-  assert.equal(r.c.settings.turnLimit, 3);
-  assert.equal(r.c.createdAt, '2026-12-09T00:00:00.000Z');
-  assert.deepEqual(r.c.messages, JSON.parse(JSON.stringify(c.messages)));
-  assert.equal(r.written.length, 0);
+  assert.equal(agents.A.inputs[1], '[Agent B]\nB reply 1\n\n[Agent C]\nC reply 1');
 });
 
-test('a restored conversation resumes where it left off, in the same agent sessions', async () => {
-  const { c, events } = setup({ turnLimit: 2 });
-  c.start('Opening');
-  await c.settled();
-  c.interject('Follow-up question');
-
-  const r = restoreFrom(events);
-  r.c.resume(4);
-  await r.c.settled();
-  assert.equal(r.c.status, 'finished');
-  // Already introduced, so no label line; only what's new since each agent's last turn.
-  assert.equal(r.agents.A.inputs[0], '[Agent B]\nB reply 1\n\n[Mediator]\nFollow-up question');
-  assert.equal(r.agents.B.inputs[0], '[Mediator]\nFollow-up question\n\n[Agent A]\nA2 reply 1');
-  assert.deepEqual(r.made, [
-    { slot: 'A', sessionId: 'A-session' },
-    { slot: 'B', sessionId: 'B-session' },
+test('with one agent, the room waits after each reply until someone posts', async () => {
+  const { b, agents, events } = setup({ order: ['A'], turnLimit: 10 });
+  b.post(YOU, 'Question one');
+  await b.settled();
+  assert.equal(b.status, 'waiting');
+  assert.equal(b.turnsUsed, 1);
+  b.post(YOU, 'Question two');
+  await b.settled();
+  assert.equal(b.status, 'waiting');
+  assert.deepEqual(agents.A.inputs, [
+    'You are Agent A. Each message below is labeled with its sender.\n\n[Mediator]\nQuestion one',
+    '[Mediator]\nQuestion two',
   ]);
-  assert.equal(r.written.filter((e) => e.type === 'conversation.reopened').length, 1);
-  assert.equal(r.written[0].type, 'conversation.reopened');
+  assert.deepEqual(
+    events.filter((e) => e.type === 'status').map((e) => e.data.to),
+    ['running', 'waiting', 'running', 'waiting'],
+  );
 });
 
-test('a conversation cut off mid-reply comes back paused and retries that reply', async () => {
-  const { c, agents, events } = setup();
-  agents.B.hold = true;
-  c.start('Opening');
-  await until(() => agents.B.waiting);
-  const snapshot = [...events]; // the log as it stood when the server "died"
-
-  const r = restoreFrom(snapshot);
-  assert.equal(r.c.status, 'paused');
-  assert.match(r.c.statusReason, /server stopped/);
-  assert.equal(r.c.nextSpeaker, 'B');
-  r.c.resume();
-  await until(() => r.agents.B.inputs.length === 1);
-  r.c.stop();
-  await r.c.settled();
-  assert.equal(r.agents.B.inputs[0], agents.B.inputs[0]);
-  assert.equal(r.made[0].sessionId, undefined, 'B never finished a turn, so it starts a new session');
-
-  c.stop();
-  await c.settled();
+test('an agent added partway through gets its intro and the history on its first turn', async () => {
+  const { b, agents } = setup({ order: ['A'], turnLimit: 3 });
+  b.post(YOU, 'Hi');
+  await b.settled();
+  const c = b.join({ kind: 'echo' });
+  assert.deepEqual([c.id, c.label], ['B', 'Agent B']);
+  await b.settled();
+  assert.deepEqual(authors(b), ['you', 'A', 'B', 'A']);
+  assert.equal(agents.B.inputs[0], 'You are Agent B. Each message below is labeled with its sender.\n\n[Mediator]\nHi\n\n[Agent A]\nA reply 1');
+  assert.equal(b.status, 'finished');
 });
 
-test('a failed conversation keeps its error when restored', async () => {
-  const { c, agents, events } = setup();
-  agents.A.failOn = 1;
-  c.start('Opening');
-  await c.settled();
-  const r = restoreFrom(events);
-  assert.equal(r.c.status, 'failed');
-  assert.match(r.c.lastError, /A broke/);
+test('a subagent geotalk runs takes turns under its own label, with its parent recorded', async () => {
+  const { b, agents } = setup({ order: ['A'], turnLimit: 3 });
+  const sub = b.join({ kind: 'echo', parent: 'A', label: 'a' });
+  assert.deepEqual([sub.id, sub.label, sub.parent], ['A.a', 'Agent A › a', 'A']);
+  b.post(YOU, 'Split the work');
+  await b.settled();
+  assert.deepEqual(authors(b), ['you', 'A', 'A.a', 'A']);
+  assert.match(agents['A.a'].inputs[0], /^You are Agent A › a\./);
+  assert.equal(agents.A.inputs[1], '[Agent A › a]\nA.a reply 1');
 });
 
-test('a log without a conversation.started event is refused', () => {
-  assert.throws(() => restoreFrom([{ type: 'conversation.created', data: { id: 'x' } }]), /no conversation.started/);
+test('a participant that connects itself posts any time; room posts reach the agents, private ones never do', async () => {
+  const { b, agents, events } = setup({ order: ['A'], turnLimit: 10 });
+  const app = b.join({ who: 'codex', via: 'app', id: 'codex', label: 'Codex app' });
+  assert.equal(app.agent, undefined);
+  b.post(YOU, 'Hi');
+  await b.settled();
+  assert.equal(b.status, 'waiting');
+
+  const statusLines = events.filter((e) => e.type === 'status').length;
+  b.post('codex', 'note to self', 'private');
+  assert.equal(b.status, 'waiting', 'a private post wakes no one');
+  assert.equal(events.filter((e) => e.type === 'status').length, statusLines);
+
+  b.post('codex', 'Shared idea');
+  await b.settled();
+  assert.equal(agents.A.inputs[1], '[Codex app]\nShared idea');
+  assert.deepEqual(b.readAs('codex').entries.map((e) => e.text), ['Hi', 'A reply 1', 'A reply 2']);
+});
+
+test('nobody can post or read as an agent geotalk runs', () => {
+  const { b } = setup();
+  assert.throws(() => b.post('A', 'pretend reply'), /run by geotalk/);
+  assert.throws(() => b.readAs('A'), /run by geotalk/);
+  assert.throws(() => b.join({ who: 'you', via: 'app', label: 'Me again' }), /already in every room/);
+  assert.deepEqual(b.readAs(YOU).entries, []);
+});
+
+test('a room with no agents stays waiting and writes no status lines', () => {
+  const { b, events } = setup({ order: [] });
+  b.join({ who: 'claude', via: 'app', id: 'claude', label: 'Claude app' });
+  b.post(YOU, 'Plan');
+  b.post('claude', 'Agreed');
+  assert.equal(b.status, 'waiting');
+  assert.equal(events.filter((e) => e.type === 'status').length, 0);
+  assert.equal(b.room.title, 'Plan');
 });

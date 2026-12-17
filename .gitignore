@@ -5,3 +5,6 @@ runs/
 geotalk.config.json
 
 node_modules/
+
+# The built page (npm run build).
+web/dist/

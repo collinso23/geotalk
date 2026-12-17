@@ -1,0 +1,72 @@
+// Read-only view of a log in an older format (anything but LOG_FORMAT).
+//
+// Old logs are evidence: they are never rewritten, and geotalk doesn't continue
+// them. This view is deliberately generic, so it keeps working whatever shape
+// a past or future format has: any line carrying a `message` or `entry`
+// object with text is shown as a message, and every line is available raw.
+
+import { titleFrom, type LoggedEvent } from './room.ts';
+
+export interface ArchivedEntry {
+  at: string | null;
+  author: string;
+  text: string;
+  turn?: number;
+}
+
+export interface ArchivedLog {
+  id: string;
+  readOnly: true;
+  /** From the first line; logs written before formats were numbered are format 1. */
+  format: number;
+  title: string;
+  createdAt: string | null;
+  lineCount: number;
+  /** Lines that couldn't be read (e.g. cut off by a crash). */
+  skipped: number;
+  entries: ArchivedEntry[];
+  lines: LoggedEvent[];
+}
+
+export function readArchive(id: string, events: LoggedEvent[], skipped = 0): ArchivedLog {
+  const first = events[0];
+  const format = typeof first?.format === 'number' ? first.format : 1;
+  const entries: ArchivedEntry[] = [];
+  for (const e of events) {
+    const item = (e.entry ?? e.message) as Record<string, unknown> | undefined;
+    if (!item || typeof item !== 'object' || typeof item.text !== 'string') continue;
+    entries.push({
+      at: typeof item.at === 'string' ? item.at : (e.at ?? null),
+      author: typeof item.author === 'string' ? item.author : '?',
+      text: item.text,
+      ...(typeof item.turn === 'number' ? { turn: item.turn } : {}),
+    });
+  }
+  const named = typeof first?.title === 'string' && first.title ? first.title : '';
+  return {
+    id,
+    readOnly: true,
+    format,
+    title: named || (entries[0] ? titleFrom(entries[0].text) : id),
+    createdAt: first?.at ?? null,
+    lineCount: events.length,
+    skipped,
+    entries,
+    lines: events,
+  };
+}
+
+/** The archived log as listed alongside live rooms. */
+export function archiveSummary(a: ArchivedLog) {
+  return {
+    id: a.id,
+    readOnly: true as const,
+    format: a.format,
+    title: a.title,
+    createdAt: a.createdAt ?? '',
+    entryCount: a.entries.length,
+    lastAt: a.entries.at(-1)?.at ?? null,
+  };
+}
+
+export type ArchiveSummary = ReturnType<typeof archiveSummary>;

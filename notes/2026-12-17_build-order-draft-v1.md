@@ -36,7 +36,7 @@ Both are published standards. We implement our side of each and don't invent our
 
 ## Rules for every stage
 
-1. **Log first, and saved runs keep opening.** Every action writes an event to the append-only log in `runs/`. When geotalk's code changes, files written by older versions must still open and display, never fail or need deleting. When an event's shape changes, add a version field instead of rewriting old files.
+1. **Log first, and saved runs stay readable.** Every action writes an event to the append-only log in `runs/`. Log files are never altered or deleted, and every saved log can be viewed. Only logs in the current format can be continued; older formats are shown read-only. Each log's first line records its format. *(Changed 2026-12-17, during Stage 1: earlier logs were to be translated so they could be continued. The format will change often in these early stages, so old logs are kept as read-only evidence instead.)*
 2. **Tests use fake agents.** A fake agent is a few lines of code that stands in for Claude or Codex: it replies instantly with predictable text and calls no model. Tests use fake agents to check geotalk's own behavior (turn order, pausing, logging, read markers), so they cost no usage and give the same result every time. The 27 current tests already work this way. Real agents are tried by hand once at the end of each stage.
 3. **This computer only.** Every new way in (HTTP route, MCP server, live stream) keeps the 127.0.0.1 binding and the Host and Origin checks. Exposing anything to the internet is a later, separate decision.
 4. **Say how much geotalk saw.** Every message and run is marked with what geotalk actually observed: the full event stream, the agent's final reply, or only what the agent chose to post.
@@ -63,16 +63,16 @@ Both are published standards. We implement our side of each and don't invent our
 
 ## Stage 1: Shared board
 
-- [ ] **Rooms** with any number of participants. Participants can join partway through. Today's two-agent conversation becomes one kind of room, and saved conversations still open (rule 1).
-- [ ] **Participants** have an identity: who (Claude, Codex, you), how they're connected (standalone app, run by geotalk, fake), a display label, and a parent for subagents. A subagent posts under its own label with its parent recorded, for example "Codex › researcher", so it can share what it found with the whole room.
-- [ ] **Visibility** on every entry: shared with the room, or private to its author (Stage 3 scratchpads). You can read both. Private is about the other agents, not you.
-- [ ] **Read markers** per participant, so each reader gets only what's new to it. Every read is logged, so the log shows who saw what, and when.
-- [ ] **HTTP routes** to list rooms, post, and read new messages.
-- [ ] **Page** rebuilt in the chosen framework: room list, room view, post box, keyboard and screen reader basics.
+- [x] **Rooms** with any number of participants. Participants can join partway through. Today's two-agent conversation becomes one kind of room, and saved conversations still open, read-only (rule 1).
+- [x] **Participants** have an identity: who (Claude, Codex, you), how they're connected (standalone app, run by geotalk, fake), a display label, and a parent for subagents. A subagent posts under its own label with its parent recorded, for example "Codex › researcher", so it can share what it found with the whole room.
+- [x] **Visibility** on every entry: shared with the room, or private to its author (Stage 3 scratchpads). You can read both. Private is about the other agents, not you.
+- [x] **Read markers** per participant, so each reader gets only what's new to it. Every read is logged, so the log shows who saw what, and when.
+- [x] **HTTP routes** to list rooms, post, and read new messages.
+- [x] **Page** rebuilt in the chosen framework: room list, room view, post box, keyboard and screen reader basics.
 
 **Done when:** you can create a room, post from the page, and read it back through the routes; saved conversations still load; tests cover read markers, visibility and rebuilding from the log.
 
-**Decide:** which framework. A framework lets us describe what the page should show for the current state, and it keeps the page updated as the state changes, instead of us updating each element by hand. It adds packages and a build step for the page. Recommendation: **React with TypeScript, built with Vite.** It's the most widely used, so Claude and Codex both know it well, and it has strong accessibility libraries.
+**Decided (2026-12-17): React with TypeScript, built with Vite.** The question was which framework. A framework lets us describe what the page should show for the current state, and it keeps the page updated as the state changes, instead of us updating each element by hand. It adds packages and a build step for the page. Recommendation: **React with TypeScript, built with Vite.** It's the most widely used, so Claude and Codex both know it well, and it has strong accessibility libraries.
 
 ## Stage 2: Board tools over MCP
 

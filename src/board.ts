@@ -1,164 +1,264 @@
-// The conversation engine: two agents (A and B) take turns replying, with the
-// mediator (you) able to pause, post a message, resume, or stop. A "turn" is
-// one agent reply; mediator messages don't use turns.
+// Turn-taking for a room. A room holds you and any number of participants;
+// this runs the ones geotalk starts itself (agents A, B, C…, and subagents).
+// The others (standalone apps, test fakes) post and read through the routes.
+//
+// Agents take turns in the order they joined. After each reply the next turn
+// goes to the next agent in that order that has something new to read. When no
+// agent has anything new, the room is "waiting", and any post wakes it.
 //
 // What each agent receives is built here (buildInput) and recorded exactly,
-// so the board can show the text that was sent, not a cleaned-up version.
+// so the page can show the text that was sent, not a cleaned-up version.
 
-import { AbortedError, AgentError, type Agent, type AgentKind, type Usage } from './agents.ts';
+import { AbortedError, AgentError, type Agent, type AgentKind } from './agents.ts';
+import {
+  checkText,
+  LOG_FORMAT,
+  Room,
+  RoomError,
+  YOU,
+  type AgentRecord,
+  type Entry,
+  type EventLog,
+  type LoggedEvent,
+  type Participant,
+  type Visibility,
+  type Who,
+} from './room.ts';
 
-export type Slot = 'A' | 'B';
-export type Author = Slot | 'mediator';
-export type Status = 'new' | 'running' | 'pausing' | 'paused' | 'finished' | 'failed' | 'stopped';
+export type { EventLog, LoggedEvent } from './room.ts';
 
-export interface SlotSettings {
-  kind: AgentKind;
-  /** Blank means the CLI's default model. */
-  model: string;
-  /** Optional standing brief, sent once at the top of this agent's first input. */
-  brief: string;
-}
+export type Status = 'waiting' | 'running' | 'pausing' | 'paused' | 'finished' | 'failed' | 'stopped';
 
 export interface Settings {
-  slots: Record<Slot, SlotSettings>;
-  firstSpeaker: Slot;
   turnLimit: number;
-  /** Adds "You are Agent X. …" to each agent's first input. */
+  /** Adds "You are <label>. …" to each agent's first input. */
   announceLabels: boolean;
 }
 
-export interface Message {
-  seq: number;
-  author: Author;
-  text: string;
-  at: string;
-  /** Agent replies only: */
-  turn?: number;
-  input?: string;
-  usage?: Usage;
+/** An agent for geotalk to run, as asked for when creating a room or adding one. */
+export interface AgentSpec {
+  kind: AgentKind;
   model?: string;
-  durationMs?: number;
-  argv?: string[];
+  brief?: string;
+  id?: string;
+  label?: string;
+  parent?: string;
 }
 
-export interface EventLog {
-  write(type: string, data: Record<string, unknown>): void;
+/** Someone who connects themselves (a standalone app, a test fake). */
+export interface GuestSpec {
+  who: Who;
+  via: 'app' | 'fake';
+  id?: string;
+  label?: string;
+  parent?: string;
 }
 
 export interface Hooks {
   log: EventLog;
-  onChange: (c: Conversation) => void;
+  onChange: (r: BoardRoom) => void;
   /** `sessionId` is set when continuing an agent session recorded in the log. */
-  makeAgent: (slot: Slot, settings: SlotSettings, sessionId?: string) => Agent;
+  makeAgent: (participant: Participant, sessionId?: string) => Agent;
+  /** Where and how the agent runs (path, version, flags, work folder), recorded when it joins. */
+  describeAgent?: (participantId: string, kind: AgentKind) => Partial<AgentRecord>;
   maxTurnLimit: number;
 }
 
-/** One line of a conversation log, as written by EventLog.write. */
-export type LoggedEvent = { type: string; at?: string } & Record<string, any>;
-
-export const other = (s: Slot): Slot => (s === 'A' ? 'B' : 'A');
-export const authorLabel = (a: Author): string => (a === 'mediator' ? 'Mediator' : `Agent ${a}`);
-
-/** Statuses from which the mediator may post and resume. */
+/** Statuses from which you may resume. */
 const HALTED: Status[] = ['paused', 'finished', 'failed'];
+/** Statuses in which you may post. */
+const YOU_MAY_POST: Status[] = ['waiting', ...HALTED];
+const WAITING_REASON = 'Nothing new for any agent. A post continues the room.';
 
-export class Conversation {
-  readonly id: string;
-  readonly createdAt: string;
+export class BoardRoom {
+  readonly room: Room;
   readonly settings: Settings;
-  status: Status = 'new';
-  statusReason = 'Not started.';
-  messages: Message[] = [];
+  status: Status = 'waiting';
+  statusReason = '';
   turnsUsed = 0;
-  nextSpeaker: Slot;
+  /** The agent that replied last; the next turn starts looking after it. */
+  lastSpeaker: string | null = null;
   lastError = '';
-  /** True when rebuilt from its log after a server restart. */
-  restored = false;
 
   private readonly hooks: Hooks;
-  private readonly agents: Partial<Record<Slot, Agent>> = {};
+  private readonly agents = new Map<string, Agent>();
   /** Each agent's CLI session (Claude session id / Codex thread id), for resuming. */
-  private readonly sessionIds: Partial<Record<Slot, string>> = {};
-  /** Index into `messages`: everything before it has been sent to that agent. */
-  private readonly delivered: Record<Slot, number> = { A: 0, B: 0 };
-  private readonly introduced: Record<Slot, boolean> = { A: false, B: false };
-  private active: { slot: Slot; turn: number; input: string; controller: AbortController } | null = null;
+  private readonly sessionIds: Record<string, string> = {};
+  private readonly introduced = new Set<string>();
+  private active: { participant: string; turn: number; input: string; controller: AbortController } | null = null;
   private loopRunning: Promise<void> | null = null;
   private reopenNoted = false;
 
-  constructor(id: string, settings: Settings, hooks: Hooks, options: { createdAt?: string; fromLog?: boolean } = {}) {
-    this.id = id;
+  private constructor(room: Room, settings: Settings, hooks: Hooks) {
+    this.room = room;
+    this.settings = settings;
     this.hooks = hooks;
-    this.createdAt = options.createdAt ?? new Date().toISOString();
-    this.settings = structuredClone(settings);
-    // Settings read back from a log were valid when written; don't reject them if limits changed since.
-    if (!options.fromLog) this.settings.turnLimit = this.checkLimit(settings.turnLimit);
-    this.nextSpeaker = settings.firstSpeaker;
+  }
+
+  get id(): string {
+    return this.room.id;
+  }
+
+  get restored(): boolean {
+    return this.room.restored;
+  }
+
+  /** Creates a room with you in it, then the given agents in speaking order. Nothing runs until something is posted. */
+  static create(
+    id: string,
+    options: { title?: string; settings: Settings; agents?: AgentSpec[]; notVisible?: string },
+    hooks: Hooks,
+  ): BoardRoom {
+    const settings: Settings = {
+      turnLimit: checkLimit(options.settings.turnLimit, hooks.maxTurnLimit),
+      announceLabels: options.settings.announceLabels !== false,
+    };
+    const title = (options.title ?? '').trim().slice(0, 100);
+    hooks.log.write('room.created', {
+      format: LOG_FORMAT,
+      id,
+      ...(title ? { title } : {}),
+      settings,
+      ...(options.notVisible ? { notVisible: options.notVisible } : {}),
+    });
+    const b = new BoardRoom(new Room(id, hooks.log, { title }), settings, hooks);
+    b.room.join({ id: YOU, who: 'you', via: 'page', label: 'Mediator' });
+    for (const spec of options.agents ?? []) b.addAgent(spec);
+    b.statusReason = b.waitingReason();
+    return b;
+  }
+
+  private waitingReason(): string {
+    if (this.agentIds().length === 0) return 'No agents run here. Participants post and read through the routes.';
+    return this.room.entries.length === 0 ? 'Waiting for a first post.' : WAITING_REASON;
   }
 
   /**
-   * Rebuilds a conversation from its log, so it can be read and continued after
-   * a server restart. Nothing is written to the log until the mediator acts on it.
+   * Rebuilds a room from its log (current format only), so it can be read and
+   * continued after a server restart. Nothing is written until someone acts on it.
    */
-  static restore(id: string, events: LoggedEvent[], hooks: Hooks): Conversation {
-    const created = events.find((e) => e.type === 'conversation.created');
-    const started = events.find((e) => e.type === 'conversation.started');
-    if (!started?.settings) throw new Error('The log has no conversation.started event.');
-    const c = new Conversation(id, started.settings as Settings, hooks, { createdAt: created?.at ?? started.at, fromLog: true });
-    const upToAtStart: Record<Slot, number> = { A: 0, B: 0 };
+  static restore(id: string, events: LoggedEvent[], hooks: Hooks): BoardRoom {
+    const created = events[0];
+    if (created?.type !== 'room.created' || created.format !== LOG_FORMAT) {
+      throw new Error(`Not a format-${LOG_FORMAT} room log.`);
+    }
+    const settings: Settings = {
+      turnLimit: Number(created.settings?.turnLimit ?? 10),
+      announceLabels: created.settings?.announceLabels !== false,
+    };
+    const b = new BoardRoom(new Room(id, hooks.log), settings, hooks);
     for (const e of events) {
+      if (b.room.apply(e)) continue;
       switch (e.type) {
-        case 'message.added':
-          c.messages.push(e.message as Message);
-          break;
-        case 'turn.started':
-          upToAtStart[e.slot as Slot] = c.messages.length;
-          break;
         case 'turn.completed': {
-          const slot = e.slot as Slot;
-          c.delivered[slot] = upToAtStart[slot];
-          c.introduced[slot] = true;
-          c.turnsUsed = Number(e.turn);
-          c.nextSpeaker = other(slot);
-          if (typeof e.sessionId === 'string' && e.sessionId) c.sessionIds[slot] = e.sessionId;
+          const who = String(e.participant);
+          b.introduced.add(who);
+          b.turnsUsed = Number(e.turn);
+          b.lastSpeaker = who;
+          if (typeof e.sessionId === 'string' && e.sessionId) b.sessionIds[who] = e.sessionId;
           break;
         }
         case 'turn.failed':
-          c.lastError = String(e.error ?? '');
+          b.lastError = String(e.error ?? '');
           break;
         case 'settings.changed':
-          if (typeof e.turnLimit?.to === 'number') c.settings.turnLimit = e.turnLimit.to;
+          if (typeof e.turnLimit?.to === 'number') b.settings.turnLimit = e.turnLimit.to;
           break;
         case 'status':
-          c.status = e.to as Status;
-          c.statusReason = String(e.reason ?? '');
+          b.status = e.to as Status;
+          b.statusReason = String(e.reason ?? '');
+          // Resuming clears the last error; the "running" line it writes is the record of that.
+          if (e.to === 'running') b.lastError = '';
           break;
       }
     }
-    if (c.status === 'running' || c.status === 'pausing' || c.status === 'new') {
-      c.status = 'paused';
-      c.statusReason = 'The server stopped during this conversation; a reply in progress, if any, was lost. Resume to continue.';
+    if (b.status === 'running' || b.status === 'pausing') {
+      b.status = 'paused';
+      b.statusReason = 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.';
+    } else if (!b.statusReason) {
+      b.statusReason = b.waitingReason();
     }
-    c.restored = true;
-    return c;
+    b.room.restored = true;
+    return b;
   }
 
-  // ---- mediator actions ---------------------------------------------------
+  // ---- participants ---------------------------------------------------------
 
-  start(opening: string): void {
-    if (this.messages.length > 0) throw new Error('This conversation has already started.');
-    const text = opening.trim();
-    if (!text) throw new Error('Write an opening message first.');
-    this.hooks.log.write('conversation.started', { settings: this.settings });
-    this.addMessage('mediator', text);
-    this.setStatus('running', 'Started.');
-    this.kick();
+  /** The agents geotalk runs here, in speaking order. */
+  agentIds(): string[] {
+    return this.room.participants.filter((p) => p.agent).map((p) => p.id);
   }
+
+  /** Adds an agent for geotalk to run. It joins the end of the turn order and gets the history on its first turn. */
+  join(spec: AgentSpec | GuestSpec): Participant {
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    this.noteReopen();
+    let p: Participant;
+    if ('kind' in spec) {
+      p = this.addAgent(spec);
+    } else {
+      if (spec.via !== 'app' && spec.via !== 'fake') throw new RoomError('invalid', '"via" must be "app" or "fake" for a participant that connects itself.');
+      if (spec.who === 'you') throw new RoomError('invalid', 'You are already in every room.');
+      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent });
+    }
+    this.changed();
+    if (p.agent) this.wake(`${p.label} joined.`);
+    return p;
+  }
+
+  private addAgent(spec: AgentSpec): Participant {
+    const kinds: AgentKind[] = ['claude', 'codex', 'echo'];
+    if (!kinds.includes(spec.kind)) throw new RoomError('invalid', `Choose an agent: ${kinds.join(', ')}.`);
+    const parent = spec.parent ? this.room.require(spec.parent) : undefined;
+    const id = this.room.resolveId({ id: spec.id, label: spec.label, parent: parent?.id, agent: { kind: spec.kind, model: '', brief: '' } });
+    const agent: AgentRecord = {
+      kind: spec.kind,
+      model: spec.model ?? '',
+      brief: spec.brief ?? '',
+      ...this.hooks.describeAgent?.(id, spec.kind),
+    };
+    return this.room.join({ id, label: spec.label, who: spec.kind, via: spec.kind === 'echo' ? 'fake' : 'geotalk', parent: parent?.id, agent });
+  }
+
+  // ---- posting and reading ----------------------------------------------------
+
+  /**
+   * Posts as a participant. You post while the room is waiting, paused,
+   * finished or failed (pause to step in). Others post any time until the room
+   * is stopped. Geotalk posts for the agents it runs.
+   */
+  post(author: string, text: unknown, visibility: Visibility = 'room'): Entry {
+    const p = this.room.require(author);
+    if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which posts its replies at its turns.`);
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (author === YOU && !YOU_MAY_POST.includes(this.status)) {
+      throw new RoomError('conflict', this.status === 'pausing' ? 'Wait for the pause to take effect, then post.' : 'Pause the room before posting.');
+    }
+    const body = checkText(text);
+    this.noteReopen();
+    const entry = this.room.post(author, body, { visibility, observed: 'post' });
+    this.changed();
+    if (entry.visibility === 'room') this.wake(`New post from ${p.label}.`);
+    return entry;
+  }
+
+  /** What's new to `reader`, for participants that read through the routes. Moves its marker and logs the read. */
+  readAs(reader: string): { entries: Entry[]; from: number; to: number } {
+    const p = this.room.require(reader);
+    if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which reads for it at its turns.`);
+    this.noteReopen();
+    const from = this.room.readUpTo[reader] ?? 0;
+    const entries = this.room.read(reader, { by: 'route' });
+    this.changed();
+    return { entries, from, to: this.room.readUpTo[reader] };
+  }
+
+  // ---- your controls --------------------------------------------------------
 
   pause(): void {
-    if (this.status !== 'running') throw new Error(`Can't pause while ${this.status}.`);
+    if (this.status !== 'running') throw new RoomError('conflict', `Can't pause while ${this.status}.`);
     if (this.active) {
-      this.setStatus('pausing', `Pausing after Agent ${this.active.slot} finishes its reply.`);
+      this.setStatus('pausing', `Pausing after ${this.room.labelOf(this.active.participant)} finishes its reply.`);
     } else {
       this.setStatus('paused', 'Paused by mediator.');
     }
@@ -170,37 +270,32 @@ export class Conversation {
       this.setStatus('running', 'Pause cancelled.');
       return;
     }
-    if (!HALTED.includes(this.status)) throw new Error(`Can't resume while ${this.status}.`);
+    if (!HALTED.includes(this.status)) throw new RoomError('conflict', `Can't resume while ${this.status}.`);
     if (this.turnsUsed >= this.settings.turnLimit) {
-      throw new Error(`All ${this.settings.turnLimit} turns are used. Raise the turn limit to continue.`);
+      throw new RoomError('conflict', `All ${this.settings.turnLimit} turns are used. Raise the turn limit to continue.`);
     }
     this.noteReopen();
     this.lastError = '';
-    this.setStatus('running', `Resumed by mediator. Agent ${this.nextSpeaker} replies next.`);
-    this.kick();
-  }
-
-  interject(text: string): void {
-    if (!HALTED.includes(this.status)) {
-      throw new Error(this.status === 'pausing' ? 'Wait for the pause to take effect, then post.' : 'Pause the conversation before posting.');
+    const next = this.pickNext();
+    if (!next) {
+      this.setStatus('waiting', WAITING_REASON);
+      return;
     }
-    const body = text.trim();
-    if (!body) throw new Error('The message is empty.');
-    this.noteReopen();
-    this.addMessage('mediator', body);
+    this.setStatus('running', `Resumed by mediator. ${this.room.labelOf(next)} replies next.`);
+    this.kick();
   }
 
   stop(): void {
     if (this.status === 'stopped') return;
     this.noteReopen();
-    const reason = this.active ? `Stopped by mediator; Agent ${this.active.slot}'s reply was cut off.` : 'Stopped by mediator.';
+    const reason = this.active ? `Stopped by mediator; ${this.room.labelOf(this.active.participant)}'s reply was cut off.` : 'Stopped by mediator.';
     this.setStatus('stopped', reason);
     this.active?.controller.abort();
   }
 
   setTurnLimit(n: number): void {
-    const limit = this.checkLimit(n);
-    if (limit < this.turnsUsed) throw new Error(`The limit can't be below the ${this.turnsUsed} turns already used.`);
+    const limit = checkLimit(n, this.hooks.maxTurnLimit);
+    if (limit < this.turnsUsed) throw new RoomError('invalid', `The limit can't be below the ${this.turnsUsed} turns already used.`);
     if (limit === this.settings.turnLimit) return;
     this.noteReopen();
     this.hooks.log.write('settings.changed', { turnLimit: { from: this.settings.turnLimit, to: limit } });
@@ -208,21 +303,49 @@ export class Conversation {
     this.changed();
   }
 
-  // ---- state for the UI -----------------------------------------------------
+  // ---- state for the page -----------------------------------------------------
 
   snapshot() {
+    const next = this.status === 'stopped' ? null : this.pickNext();
     return {
       id: this.id,
-      createdAt: this.createdAt,
+      readOnly: false as const,
+      format: LOG_FORMAT,
+      title: this.room.title || 'Untitled room',
+      createdAt: this.room.createdAt,
+      restored: this.restored,
       settings: this.settings,
       status: this.status,
       statusReason: this.statusReason,
       turnsUsed: this.turnsUsed,
-      nextSpeaker: this.nextSpeaker,
-      active: this.active ? { slot: this.active.slot, turn: this.active.turn, input: this.active.input } : null,
+      next: next ? { participant: next, label: this.room.labelOf(next) } : null,
+      active: this.active ? { participant: this.active.participant, turn: this.active.turn, input: this.active.input } : null,
       lastError: this.lastError,
+      participants: this.room.participants.map((p) => ({
+        ...p,
+        readUpTo: this.room.readUpTo[p.id] ?? 0,
+        lastReadAt: this.room.lastReadAt[p.id] ?? null,
+      })),
+      entries: this.room.entries,
+    };
+  }
+
+  summary() {
+    const last = this.room.entries.at(-1);
+    return {
+      id: this.id,
+      readOnly: false as const,
+      format: LOG_FORMAT,
+      title: this.room.title || 'Untitled room',
+      createdAt: this.room.createdAt,
       restored: this.restored,
-      messages: this.messages,
+      participantCount: this.room.participants.length,
+      agentCount: this.agentIds().length,
+      entryCount: this.room.entries.length,
+      lastAt: last?.at ?? null,
+      status: this.status,
+      turnsUsed: this.turnsUsed,
+      turnLimit: this.settings.turnLimit,
     };
   }
 
@@ -232,6 +355,28 @@ export class Conversation {
   }
 
   // ---- the turn loop --------------------------------------------------------
+
+  /** The next agent in speaking order, after the last one to reply, that has something new to read. */
+  pickNext(): string | null {
+    const order = this.agentIds();
+    const start = this.lastSpeaker ? order.indexOf(this.lastSpeaker) + 1 : 0;
+    for (let i = 0; i < order.length; i++) {
+      const id = order[(start + i) % order.length];
+      if (this.room.unread(id).length > 0) return id;
+    }
+    return null;
+  }
+
+  /** A waiting room starts again when some agent has something new. */
+  private wake(reason: string): void {
+    if (this.status !== 'waiting' || !this.pickNext()) return;
+    if (this.turnsUsed >= this.settings.turnLimit) {
+      this.setStatus('finished', `Turn limit reached (${this.turnsUsed} of ${this.settings.turnLimit}). Raise the limit and resume to continue.`);
+      return;
+    }
+    this.setStatus('running', reason);
+    this.kick();
+  }
 
   private kick(): void {
     if (this.loopRunning) return;
@@ -246,25 +391,31 @@ export class Conversation {
         this.setStatus('finished', `Turn limit reached (${this.turnsUsed} of ${this.settings.turnLimit}).`);
         break;
       }
-      await this.takeTurn(this.nextSpeaker);
+      const next = this.pickNext();
+      if (!next) {
+        this.setStatus('waiting', WAITING_REASON);
+        break;
+      }
+      await this.takeTurn(next);
     }
     if (this.status === 'pausing') this.setStatus('paused', 'Paused by mediator.');
   }
 
-  private async takeTurn(slot: Slot): Promise<void> {
-    const upTo = this.messages.length;
-    const input = this.buildInput(slot, upTo);
+  private async takeTurn(id: string): Promise<void> {
+    const p = this.room.require(id);
+    const upTo = this.room.entries.length;
+    const input = this.buildInput(id, upTo);
     const turn = this.turnsUsed + 1;
     const controller = new AbortController();
-    this.active = { slot, turn, input, controller };
-    this.hooks.log.write('turn.started', { slot, turn, input });
+    this.active = { participant: id, turn, input, controller };
+    this.hooks.log.write('turn.started', { participant: id, turn, input });
     this.changed();
 
     try {
-      const agent = this.agentFor(slot);
+      const agent = this.agentFor(p);
       const r = await agent.send(input, controller.signal);
       this.hooks.log.write('turn.completed', {
-        slot,
+        participant: id,
         turn,
         text: r.text,
         usage: r.usage,
@@ -275,60 +426,57 @@ export class Conversation {
         rawLines: r.rawLines,
         stderr: r.stderr,
       });
-      this.delivered[slot] = upTo;
-      this.introduced[slot] = true;
-      if (r.sessionId) this.sessionIds[slot] = r.sessionId;
+      this.introduced.add(id);
+      if (r.sessionId) this.sessionIds[id] = r.sessionId;
       this.turnsUsed = turn;
-      this.nextSpeaker = other(slot);
+      this.lastSpeaker = id;
       this.active = null;
-      this.addMessage(slot, r.text, { turn, input, usage: r.usage, model: r.model, durationMs: r.durationMs, argv: r.argv });
+      // The agent has now read everything it was sent; then its reply goes in the room.
+      this.room.read(id, { by: 'turn', upTo, turn });
+      this.room.post(id, r.text, {
+        observed: p.agent?.kind === 'echo' ? 'reply' : 'stream',
+        extra: { turn, input, usage: r.usage, model: r.model, durationMs: r.durationMs, argv: r.argv },
+      });
+      this.changed();
     } catch (err) {
       this.active = null;
       if (err instanceof AbortedError || controller.signal.aborted) {
-        this.hooks.log.write('turn.aborted', { slot, turn });
+        this.hooks.log.write('turn.aborted', { participant: id, turn });
       } else {
         const message = err instanceof Error ? err.message : String(err);
         const detail = err instanceof AgentError ? err.detail : undefined;
-        this.hooks.log.write('turn.failed', { slot, turn, error: message, ...detail });
+        this.hooks.log.write('turn.failed', { participant: id, turn, error: message, ...detail });
         this.lastError = message;
-        // Not marked delivered: resuming retries this agent with the same input.
-        this.setStatus('failed', `Agent ${slot} failed: ${message}`);
+        // The marker didn't move: resuming retries this agent with the same input.
+        this.setStatus('failed', `${p.label} failed: ${message}`);
       }
       this.changed();
     }
   }
 
-  /** The exact text sent to `slot` for its next turn. */
-  private buildInput(slot: Slot, upTo: number): string {
+  /** The exact text sent to agent `id` for its next turn: everything new to it up to entry `upTo`, labeled by sender. */
+  private buildInput(id: string, upTo: number): string {
+    const p = this.room.require(id);
     const parts: string[] = [];
-    if (!this.introduced[slot]) {
-      if (this.settings.announceLabels) parts.push(`You are Agent ${slot}. Each message below is labeled with its sender.`);
-      const brief = this.settings.slots[slot].brief.trim();
+    if (!this.introduced.has(id)) {
+      if (this.settings.announceLabels) parts.push(`You are ${p.label}. Each message below is labeled with its sender.`);
+      const brief = (p.agent?.brief ?? '').trim();
       if (brief) parts.push(brief);
     }
-    for (const m of this.messages.slice(this.delivered[slot], upTo)) {
-      if (m.author !== slot) parts.push(`[${authorLabel(m.author)}]\n${m.text}`);
-    }
+    for (const e of this.room.unread(id, upTo)) parts.push(`[${this.room.labelOf(e.author)}]\n${e.text}`);
     return parts.length > 0 ? parts.join('\n\n') : '(No new messages.)';
   }
 
-  private agentFor(slot: Slot): Agent {
-    let agent = this.agents[slot];
+  private agentFor(p: Participant): Agent {
+    let agent = this.agents.get(p.id);
     if (!agent) {
-      agent = this.hooks.makeAgent(slot, this.settings.slots[slot], this.sessionIds[slot]);
-      this.agents[slot] = agent;
+      agent = this.hooks.makeAgent(p, this.sessionIds[p.id]);
+      this.agents.set(p.id, agent);
     }
     return agent;
   }
 
   // ---- helpers --------------------------------------------------------------
-
-  private addMessage(author: Author, text: string, extra: Partial<Message> = {}): void {
-    const message: Message = { seq: this.messages.length + 1, author, text, at: new Date().toISOString(), ...extra };
-    this.messages.push(message);
-    this.hooks.log.write('message.added', { message });
-    this.changed();
-  }
 
   private setStatus(status: Status, reason: string): void {
     const from = this.status;
@@ -338,21 +486,24 @@ export class Conversation {
     this.changed();
   }
 
-  /** The first change to a restored conversation is marked in its log. */
+  /** The first change to a restored room is marked in its log. */
   private noteReopen(): void {
-    if (!this.restored || this.reopenNoted) return;
+    if (!this.room.restored || this.reopenNoted) return;
     this.reopenNoted = true;
-    this.hooks.log.write('conversation.reopened', { reason: 'Rebuilt from this log after a server restart.' });
-  }
-
-  private checkLimit(n: number): number {
-    if (!Number.isInteger(n) || n < 1 || n > this.hooks.maxTurnLimit) {
-      throw new Error(`The turn limit must be a whole number from 1 to ${this.hooks.maxTurnLimit}.`);
-    }
-    return n;
+    this.hooks.log.write('room.reopened', { reason: 'Rebuilt from this log after a server restart.' });
   }
 
   private changed(): void {
     this.hooks.onChange(this);
   }
+}
+
+export type RoomSnapshot = ReturnType<BoardRoom['snapshot']>;
+export type RoomSummary = ReturnType<BoardRoom['summary']>;
+
+function checkLimit(n: number, max: number): number {
+  if (!Number.isInteger(n) || n < 1 || n > max) {
+    throw new RoomError('invalid', `The turn limit must be a whole number from 1 to ${max}.`);
+  }
+  return n;
 }
