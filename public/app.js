@@ -26,6 +26,11 @@ function el(tag, className, text) {
 }
 
 const fmtTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const fmtWhen = (iso) => {
+  const d = new Date(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? fmtTime(iso) : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+};
 const fmtNum = (n) => Number(n).toLocaleString();
 const quoteArg = (a) => (a === '' ? '""' : /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
 
@@ -121,9 +126,9 @@ function renderList() {
       const button = el('button', `conv-item${c.id === ui.selected ? ' selected' : ''}`);
       button.type = 'button';
       button.append(
-        el('span', 'conv-title', `${fmtTime(c.createdAt)} · A ${agentName(c, 'A')} vs B ${agentName(c, 'B')}`),
+        el('span', 'conv-title', `${fmtWhen(c.createdAt)} · A ${agentName(c, 'A')} vs B ${agentName(c, 'B')}`),
         el('span', `pill small status-${c.status}`, c.status),
-        el('span', 'conv-turns', `${c.turnsUsed}/${c.settings.turnLimit} turns`),
+        el('span', 'conv-turns', `${c.turnsUsed}/${c.settings.turnLimit} turns${c.restored ? ' · from log' : ''}`),
       );
       button.addEventListener('click', () => {
         ui.selected = c.id;
@@ -206,7 +211,8 @@ function renderConversation() {
   $('#status-reason').textContent = c.statusReason;
   $('#conv-meta').textContent =
     `A: ${agentName(c, 'A')} · B: ${agentName(c, 'B')} · first speaker ${c.settings.firstSpeaker} · ` +
-    `labels ${c.settings.announceLabels ? 'on' : 'off'} · log: ${ui.runsDir}\\${c.id}.jsonl`;
+    `labels ${c.settings.announceLabels ? 'on' : 'off'} · log: ${ui.runsDir}\\${c.id}.jsonl` +
+    (c.restored ? ' · rebuilt from its log after a server restart' : '');
 
   $('#btn-pause').disabled = c.status !== 'running';
   $('#btn-resume').disabled = !(HALTED.includes(c.status) || c.status === 'pausing');

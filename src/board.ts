@@ -48,9 +48,13 @@ export interface EventLog {
 export interface Hooks {
   log: EventLog;
   onChange: (c: Conversation) => void;
-  makeAgent: (slot: Slot, settings: SlotSettings) => Agent;
+  /** `sessionId` is set when continuing an agent session recorded in the log. */
+  makeAgent: (slot: Slot, settings: SlotSettings, sessionId?: string) => Agent;
   maxTurnLimit: number;
 }
+
+/** One line of a conversation log, as written by EventLog.write. */
+export type LoggedEvent = { type: string; at?: string } & Record<string, any>;
 
 export const other = (s: Slot): Slot => (s === 'A' ? 'B' : 'A');
 export const authorLabel = (a: Author): string => (a === 'mediator' ? 'Mediator' : `Agent ${a}`);
@@ -60,7 +64,7 @@ const HALTED: Status[] = ['paused', 'finished', 'failed'];
 
 export class Conversation {
   readonly id: string;
-  readonly createdAt = new Date().toISOString();
+  readonly createdAt: string;
   readonly settings: Settings;
   status: Status = 'new';
   statusReason = 'Not started.';
@@ -68,21 +72,75 @@ export class Conversation {
   turnsUsed = 0;
   nextSpeaker: Slot;
   lastError = '';
+  /** True when rebuilt from its log after a server restart. */
+  restored = false;
 
   private readonly hooks: Hooks;
   private readonly agents: Partial<Record<Slot, Agent>> = {};
+  /** Each agent's CLI session (Claude session id / Codex thread id), for resuming. */
+  private readonly sessionIds: Partial<Record<Slot, string>> = {};
   /** Index into `messages`: everything before it has been sent to that agent. */
   private readonly delivered: Record<Slot, number> = { A: 0, B: 0 };
   private readonly introduced: Record<Slot, boolean> = { A: false, B: false };
   private active: { slot: Slot; turn: number; input: string; controller: AbortController } | null = null;
   private loopRunning: Promise<void> | null = null;
+  private reopenNoted = false;
 
-  constructor(id: string, settings: Settings, hooks: Hooks) {
+  constructor(id: string, settings: Settings, hooks: Hooks, options: { createdAt?: string; fromLog?: boolean } = {}) {
     this.id = id;
     this.hooks = hooks;
+    this.createdAt = options.createdAt ?? new Date().toISOString();
     this.settings = structuredClone(settings);
-    this.settings.turnLimit = this.checkLimit(settings.turnLimit);
+    // Settings read back from a log were valid when written; don't reject them if limits changed since.
+    if (!options.fromLog) this.settings.turnLimit = this.checkLimit(settings.turnLimit);
     this.nextSpeaker = settings.firstSpeaker;
+  }
+
+  /**
+   * Rebuilds a conversation from its log, so it can be read and continued after
+   * a server restart. Nothing is written to the log until the mediator acts on it.
+   */
+  static restore(id: string, events: LoggedEvent[], hooks: Hooks): Conversation {
+    const created = events.find((e) => e.type === 'conversation.created');
+    const started = events.find((e) => e.type === 'conversation.started');
+    if (!started?.settings) throw new Error('The log has no conversation.started event.');
+    const c = new Conversation(id, started.settings as Settings, hooks, { createdAt: created?.at ?? started.at, fromLog: true });
+    const upToAtStart: Record<Slot, number> = { A: 0, B: 0 };
+    for (const e of events) {
+      switch (e.type) {
+        case 'message.added':
+          c.messages.push(e.message as Message);
+          break;
+        case 'turn.started':
+          upToAtStart[e.slot as Slot] = c.messages.length;
+          break;
+        case 'turn.completed': {
+          const slot = e.slot as Slot;
+          c.delivered[slot] = upToAtStart[slot];
+          c.introduced[slot] = true;
+          c.turnsUsed = Number(e.turn);
+          c.nextSpeaker = other(slot);
+          if (typeof e.sessionId === 'string' && e.sessionId) c.sessionIds[slot] = e.sessionId;
+          break;
+        }
+        case 'turn.failed':
+          c.lastError = String(e.error ?? '');
+          break;
+        case 'settings.changed':
+          if (typeof e.turnLimit?.to === 'number') c.settings.turnLimit = e.turnLimit.to;
+          break;
+        case 'status':
+          c.status = e.to as Status;
+          c.statusReason = String(e.reason ?? '');
+          break;
+      }
+    }
+    if (c.status === 'running' || c.status === 'pausing' || c.status === 'new') {
+      c.status = 'paused';
+      c.statusReason = 'The server stopped during this conversation; a reply in progress, if any, was lost. Resume to continue.';
+    }
+    c.restored = true;
+    return c;
   }
 
   // ---- mediator actions ---------------------------------------------------
@@ -116,6 +174,7 @@ export class Conversation {
     if (this.turnsUsed >= this.settings.turnLimit) {
       throw new Error(`All ${this.settings.turnLimit} turns are used. Raise the turn limit to continue.`);
     }
+    this.noteReopen();
     this.lastError = '';
     this.setStatus('running', `Resumed by mediator. Agent ${this.nextSpeaker} replies next.`);
     this.kick();
@@ -127,11 +186,13 @@ export class Conversation {
     }
     const body = text.trim();
     if (!body) throw new Error('The message is empty.');
+    this.noteReopen();
     this.addMessage('mediator', body);
   }
 
   stop(): void {
     if (this.status === 'stopped') return;
+    this.noteReopen();
     const reason = this.active ? `Stopped by mediator; Agent ${this.active.slot}'s reply was cut off.` : 'Stopped by mediator.';
     this.setStatus('stopped', reason);
     this.active?.controller.abort();
@@ -141,6 +202,7 @@ export class Conversation {
     const limit = this.checkLimit(n);
     if (limit < this.turnsUsed) throw new Error(`The limit can't be below the ${this.turnsUsed} turns already used.`);
     if (limit === this.settings.turnLimit) return;
+    this.noteReopen();
     this.hooks.log.write('settings.changed', { turnLimit: { from: this.settings.turnLimit, to: limit } });
     this.settings.turnLimit = limit;
     this.changed();
@@ -159,6 +221,7 @@ export class Conversation {
       nextSpeaker: this.nextSpeaker,
       active: this.active ? { slot: this.active.slot, turn: this.active.turn, input: this.active.input } : null,
       lastError: this.lastError,
+      restored: this.restored,
       messages: this.messages,
     };
   }
@@ -214,6 +277,7 @@ export class Conversation {
       });
       this.delivered[slot] = upTo;
       this.introduced[slot] = true;
+      if (r.sessionId) this.sessionIds[slot] = r.sessionId;
       this.turnsUsed = turn;
       this.nextSpeaker = other(slot);
       this.active = null;
@@ -251,7 +315,7 @@ export class Conversation {
   private agentFor(slot: Slot): Agent {
     let agent = this.agents[slot];
     if (!agent) {
-      agent = this.hooks.makeAgent(slot, this.settings.slots[slot]);
+      agent = this.hooks.makeAgent(slot, this.settings.slots[slot], this.sessionIds[slot]);
       this.agents[slot] = agent;
     }
     return agent;
@@ -272,6 +336,13 @@ export class Conversation {
     this.statusReason = reason;
     this.hooks.log.write('status', { from, to: status, reason });
     this.changed();
+  }
+
+  /** The first change to a restored conversation is marked in its log. */
+  private noteReopen(): void {
+    if (!this.restored || this.reopenNoted) return;
+    this.reopenNoted = true;
+    this.hooks.log.write('conversation.reopened', { reason: 'Rebuilt from this log after a server restart.' });
   }
 
   private checkLimit(n: number): number {

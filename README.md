@@ -73,4 +73,8 @@ The exact flags are recorded in every log.
 
 The TypeScript runs directly on Node 24, which strips the types. Nothing is compiled, and types aren't checked unless you add TypeScript yourself (`npm i -D typescript @types/node`, then `npx tsc`).
 
-Conversations are kept in memory until the server restarts. The logs stay on disk.
+## Saved conversations
+
+When the server starts, it rebuilds every conversation in `runs/` from its log, so they appear in the list marked "from log". A conversation that was running when the server stopped comes back paused. You can resume any of them. Each agent continues its own CLI session (Claude session id or Codex thread id, read from the log), and the log gets a `conversation.reopened` line, then continues. Lines that can't be read are skipped and counted at startup.
+
+To run a second, separate board: `node src/server.ts --port 4318 --runs <folder>`.

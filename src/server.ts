@@ -1,15 +1,15 @@
 // Local web server: serves the board page, runs conversations, and streams
 // updates to the page with Server-Sent Events. Listens on 127.0.0.1 only.
 
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { extname, join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { CLAUDE_TALK_ONLY_ARGS, CODEX_TALK_ONLY_ARGS, ClaudeAgent, CodexAgent, EchoAgent, type Agent, type AgentKind } from './agents.ts';
-import { Conversation, type Settings, type Slot, type SlotSettings } from './board.ts';
+import { Conversation, type Hooks, type Settings, type Slot, type SlotSettings } from './board.ts';
 import { describeAgents, loadConfig, PROJECT_ROOT } from './config.ts';
-import { JsonlLog } from './log.ts';
+import { JsonlLog, readLog } from './log.ts';
 
 const config = loadConfig();
 const agentInfo = describeAgents(config);
@@ -36,18 +36,48 @@ function newId(): string {
 }
 
 function makeAgent(conversationId: string) {
-  return (slot: Slot, s: SlotSettings): Agent => {
+  return (slot: Slot, s: SlotSettings, sessionId?: string): Agent => {
+    // The same folder every time: Claude Code files its sessions by working folder,
+    // so resuming after a restart needs the folder the session started in.
     const cwd = join(config.workRoot, conversationId, slot);
     mkdirSync(cwd, { recursive: true });
+    const info = agentInfo.find((a) => a.kind === s.kind);
+    if (s.kind !== 'echo' && !info?.available) {
+      throw new Error(`${info?.label ?? s.kind} was not found on this machine.`);
+    }
     switch (s.kind) {
       case 'claude':
-        return new ClaudeAgent(config.claudePath as string, cwd, s.model, config.turnTimeoutMs);
+        return new ClaudeAgent(config.claudePath as string, cwd, s.model, config.turnTimeoutMs, sessionId);
       case 'codex':
-        return new CodexAgent(config.codexPath as string, cwd, s.model, config.turnTimeoutMs);
+        return new CodexAgent(config.codexPath as string, cwd, s.model, config.turnTimeoutMs, sessionId);
       case 'echo':
         return new EchoAgent();
     }
   };
+}
+
+function hooksFor(id: string, log: JsonlLog): Hooks {
+  return { log, onChange: (c) => broadcast(c), makeAgent: makeAgent(id), maxTurnLimit: config.maxTurnLimit };
+}
+
+/** Rebuilds every conversation in the runs folder, so the board shows them after a restart. */
+function loadSavedConversations(): number {
+  if (!existsSync(config.runsDir)) return 0;
+  let loaded = 0;
+  for (const name of readdirSync(config.runsDir).filter((n) => n.endsWith('.jsonl')).sort()) {
+    const file = join(config.runsDir, name);
+    const id = basename(name, '.jsonl');
+    try {
+      const { events, skipped } = readLog(file);
+      const c = Conversation.restore(id, events, hooksFor(id, new JsonlLog(file)));
+      if (skipped > 0) console.warn(`  ${name}: skipped ${skipped} unreadable line(s).`);
+      conversations.set(id, c);
+      loaded += 1;
+    } catch (err) {
+      console.warn(`  Not loaded: ${name} (${err instanceof Error ? err.message : String(err)})`);
+    }
+  }
+  return loaded;
 }
 
 function text(value: unknown, max: number, field: string): string {
@@ -82,12 +112,7 @@ function createConversation(body: unknown): Conversation {
   const log = new JsonlLog(join(config.runsDir, `${id}.jsonl`));
   let conversation: Conversation;
   try {
-    conversation = new Conversation(id, settings, {
-      log,
-      onChange: (c) => broadcast(c),
-      makeAgent: makeAgent(id),
-      maxTurnLimit: config.maxTurnLimit,
-    });
+    conversation = new Conversation(id, settings, hooksFor(id, log));
   } catch (err) {
     throw new HttpError(400, err instanceof Error ? err.message : String(err));
   }
@@ -108,7 +133,7 @@ function createConversation(body: unknown): Conversation {
 
 function find(id: string): Conversation {
   const c = conversations.get(id);
-  if (!c) throw new HttpError(404, 'No conversation with that id (conversations live until the server restarts).');
+  if (!c) throw new HttpError(404, 'No conversation with that id.');
   return c;
 }
 
@@ -240,12 +265,14 @@ const server = createServer((req, res) => {
   });
 });
 
+const loadedCount = loadSavedConversations();
+
 server.listen(config.port, '127.0.0.1', () => {
   console.log(`GeoTalk board: http://127.0.0.1:${config.port}`);
   for (const a of agentInfo.filter((x) => x.kind !== 'echo')) {
     console.log(`  ${a.label}: ${a.available ? `${a.version} (${a.path})` : 'not found'}`);
   }
-  console.log(`  Logs: ${config.runsDir}`);
+  console.log(`  Logs: ${config.runsDir} (${loadedCount} saved conversation(s) loaded)`);
 });
 
 function shutdown(): void {

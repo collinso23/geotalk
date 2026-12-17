@@ -59,12 +59,23 @@ function detectCodex(): string | null {
   return onPath(process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex']) ?? newestCodexInAppFolder();
 }
 
-export function loadConfig(): Config {
+/** Command-line overrides: `--port <n>` and `--runs <folder>` (handy for a second, separate board). */
+function argOverrides(argv: string[]): Partial<Config> {
+  const out: Partial<Config> = {};
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
+    else if (argv[i] === '--runs' && argv[i + 1]) out.runsDir = argv[++i];
+  }
+  return out;
+}
+
+export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
   const file = join(PROJECT_ROOT, 'geotalk.config.json');
   let overrides: Partial<Config> = {};
   if (existsSync(file)) {
     overrides = JSON.parse(readFileSync(file, 'utf8')) as Partial<Config>;
   }
+  overrides = { ...overrides, ...argOverrides(argv) };
   return {
     port: overrides.port ?? 4317,
     claudePath: overrides.claudePath ?? detectClaude(),

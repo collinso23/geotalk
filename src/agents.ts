@@ -168,11 +168,16 @@ export class ClaudeAgent implements Agent {
   private readonly model: string;
   private readonly timeoutMs: number;
 
-  constructor(exe: string, cwd: string, model: string, timeoutMs: number) {
+  /** Pass `sessionId` to continue a session started earlier (e.g. before a server restart). */
+  constructor(exe: string, cwd: string, model: string, timeoutMs: number, sessionId?: string) {
     this.exe = exe;
     this.cwd = cwd;
     this.model = model;
     this.timeoutMs = timeoutMs;
+    if (sessionId) {
+      this.sessionId = sessionId;
+      this.started = true;
+    }
   }
 
   async send(input: string, signal: AbortSignal): Promise<TurnResult> {
@@ -253,11 +258,13 @@ export class CodexAgent implements Agent {
   private readonly model: string;
   private readonly timeoutMs: number;
 
-  constructor(exe: string, cwd: string, model: string, timeoutMs: number) {
+  /** Pass `threadId` to continue a thread started earlier (e.g. before a server restart). */
+  constructor(exe: string, cwd: string, model: string, timeoutMs: number, threadId?: string) {
     this.exe = exe;
     this.cwd = cwd;
     this.model = model;
     this.timeoutMs = timeoutMs;
+    this.threadId = threadId || undefined;
   }
 
   async send(input: string, signal: AbortSignal): Promise<TurnResult> {

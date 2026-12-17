@@ -9,6 +9,6 @@
   },
   "scripts": {
     "start": "node src/server.ts",
-    "test": "node --test test/board.test.ts test/agents.test.ts"
+    "test": "node --test test/board.test.ts test/agents.test.ts test/log.test.ts"
   }
 }
