@@ -117,3 +117,29 @@ test('a room is rebuilt from its own lines', () => {
   assert.deepEqual(copy.unread('codex'), []);
   assert.equal(copy.apply({ type: 'turn.started' }), false, 'non-room lines are left to the caller');
 });
+
+test('a participant that connects itself reads the conversation, unless it joined with the full view', () => {
+  const { room, events } = makeRoom();
+  room.join({ id: 'A', who: 'echo', via: 'fake', agent: { kind: 'echo', model: '', brief: 'Argue against.' } });
+  const plain = room.join({ id: 'app', who: 'codex', via: 'app', label: 'Codex app' });
+  const judge = room.join({ id: 'judge', who: 'claude', via: 'app', label: 'Judge', view: 'full' });
+  assert.equal(plain.view, 'conversation');
+  assert.equal(judge.view, 'full');
+  assert.equal(room.participant(YOU)?.view, undefined, 'you always see everything');
+  assert.equal(room.participant('A')?.view, undefined, 'agents geotalk runs get the conversation as text in their input');
+  assert.equal(events.find((e) => e.type === 'participant.joined' && e.participant.id === 'judge')?.participant.view, 'full');
+
+  const reply = room.post('A', 'No.', {
+    observed: 'reply',
+    extra: { turn: 1, input: 'You are Agent A.\n\nArgue against.', tools: { available: [], calls: [] }, durationMs: 5 },
+  });
+  assert.deepEqual(room.asRead('app', reply), { seq: 1, author: 'A', label: 'Agent A', visibility: 'room', at: reply.at, text: 'No.' });
+  assert.deepEqual(room.asRead('judge', reply), { ...reply, label: 'Agent A' });
+  assert.deepEqual(room.asRead(YOU, reply), { ...reply, label: 'Agent A' });
+
+  assert.throws(() => room.join({ id: 'x', who: 'codex', via: 'app', label: 'X', view: 'everything' as never }), /"view" must be one of/);
+  assert.throws(
+    () => room.join({ id: 'y', who: 'echo', via: 'fake', view: 'full', agent: { kind: 'echo', model: '', brief: '' } }),
+    /A view is for participants that connect themselves/,
+  );
+});

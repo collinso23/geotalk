@@ -9,7 +9,7 @@
 // What each agent receives is built here (buildInput) and recorded exactly,
 // so the page can show the text that was sent, not a cleaned-up version.
 
-import { AbortedError, AgentError, type Agent, type AgentKind } from './agents.ts';
+import { AbortedError, AgentError, type Agent, type AgentKind, type AgentResume, type Usage } from './agents.ts';
 import {
   checkText,
   LOG_FORMAT,
@@ -21,6 +21,8 @@ import {
   type EventLog,
   type LoggedEvent,
   type Participant,
+  type ReadEntry,
+  type View,
   type Visibility,
   type Who,
 } from './room.ts';
@@ -52,13 +54,15 @@ export interface GuestSpec {
   id?: string;
   label?: string;
   parent?: string;
+  /** What reading gives it; conversation if not given. */
+  view?: View;
 }
 
 export interface Hooks {
   log: EventLog;
   onChange: (r: BoardRoom) => void;
-  /** `sessionId` is set when continuing an agent session recorded in the log. */
-  makeAgent: (participant: Participant, sessionId?: string) => Agent;
+  /** `resume` is set when continuing an agent session recorded in the log. */
+  makeAgent: (participant: Participant, resume?: AgentResume) => Agent;
   /** Where and how the agent runs (path, version, flags, work folder), recorded when it joins. */
   describeAgent?: (participantId: string, kind: AgentKind) => Partial<AgentRecord>;
   maxTurnLimit: number;
@@ -84,6 +88,8 @@ export class BoardRoom {
   private readonly agents = new Map<string, Agent>();
   /** Each agent's CLI session (Claude session id / Codex thread id), for resuming. */
   private readonly sessionIds: Record<string, string> = {};
+  /** What each agent's CLI reported after its last completed turn (Codex: running totals for its thread). */
+  private readonly usageTotals: Record<string, Usage> = {};
   private readonly introduced = new Set<string>();
   private active: { participant: string; turn: number; input: string; controller: AbortController } | null = null;
   private loopRunning: Promise<void> | null = null;
@@ -156,6 +162,10 @@ export class BoardRoom {
           b.turnsUsed = Number(e.turn);
           b.lastSpeaker = who;
           if (typeof e.sessionId === 'string' && e.sessionId) b.sessionIds[who] = e.sessionId;
+          // Lines written before usageTotals was logged have only usage, which for
+          // Codex was its running total; Claude Code doesn't use this.
+          const totals = e.usageTotals ?? e.usage;
+          if (totals && typeof totals === 'object') b.usageTotals[who] = totals as Usage;
           break;
         }
         case 'turn.failed':
@@ -199,7 +209,7 @@ export class BoardRoom {
     } else {
       if (spec.via !== 'app' && spec.via !== 'fake') throw new RoomError('invalid', '"via" must be "app" or "fake" for a participant that connects itself.');
       if (spec.who === 'you') throw new RoomError('invalid', 'You are already in every room.');
-      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent });
+      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view });
     }
     this.changed();
     if (p.agent) this.wake(`${p.label} joined.`);
@@ -243,12 +253,13 @@ export class BoardRoom {
   }
 
   /** What's new to `reader`, for participants that read through the routes. Moves its marker and logs the read. */
-  readAs(reader: string): { entries: Entry[]; from: number; to: number } {
+  /** A read through the route: what's new to `reader`, in its view (see Room.asRead). */
+  readAs(reader: string): { entries: ReadEntry[]; from: number; to: number } {
     const p = this.room.require(reader);
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which reads for it at its turns.`);
     this.noteReopen();
     const from = this.room.readUpTo[reader] ?? 0;
-    const entries = this.room.read(reader, { by: 'route' });
+    const entries = this.room.read(reader, { by: 'route' }).map((e) => this.room.asRead(reader, e));
     this.changed();
     return { entries, from, to: this.room.readUpTo[reader] };
   }
@@ -419,6 +430,7 @@ export class BoardRoom {
         turn,
         text: r.text,
         usage: r.usage,
+        usageTotals: r.usageTotals,
         model: r.model,
         sessionId: r.sessionId,
         durationMs: r.durationMs,
@@ -428,6 +440,7 @@ export class BoardRoom {
       });
       this.introduced.add(id);
       if (r.sessionId) this.sessionIds[id] = r.sessionId;
+      if (r.usageTotals) this.usageTotals[id] = r.usageTotals;
       this.turnsUsed = turn;
       this.lastSpeaker = id;
       this.active = null;
@@ -435,7 +448,7 @@ export class BoardRoom {
       this.room.read(id, { by: 'turn', upTo, turn });
       this.room.post(id, r.text, {
         observed: p.agent?.kind === 'echo' ? 'reply' : 'stream',
-        extra: { turn, input, usage: r.usage, model: r.model, durationMs: r.durationMs, argv: r.argv },
+        extra: { turn, input, usage: r.usage, tools: r.tools, model: r.model, durationMs: r.durationMs, argv: r.argv },
       });
       this.changed();
     } catch (err) {
@@ -470,7 +483,8 @@ export class BoardRoom {
   private agentFor(p: Participant): Agent {
     let agent = this.agents.get(p.id);
     if (!agent) {
-      agent = this.hooks.makeAgent(p, this.sessionIds[p.id]);
+      const sessionId = this.sessionIds[p.id];
+      agent = this.hooks.makeAgent(p, sessionId ? { sessionId, usageTotals: this.usageTotals[p.id] } : undefined);
       this.agents.set(p.id, agent);
     }
     return agent;

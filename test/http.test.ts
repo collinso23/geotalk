@@ -179,3 +179,32 @@ test('a restarted board lists the same rooms', async () => {
     await b.close();
   }
 });
+
+test('reading through the route gives each participant its own view', async () => {
+  const s = await startBoard(tempRuns());
+  try {
+    const created = await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo', brief: 'Keep it short.' }], turnLimit: 1, opening: 'Hi' });
+    const id = created.body.id;
+    let room = created.body;
+    for (let i = 0; i < 100 && room.status !== 'finished'; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+      room = (await s.call('GET', `/api/rooms/${id}`)).body;
+    }
+    assert.equal(room.status, 'finished');
+
+    assert.equal((await s.call('POST', `/api/rooms/${id}/join`, { who: 'codex', via: 'app', id: 'app', label: 'Codex app' })).body.view, 'conversation');
+    assert.equal((await s.call('POST', `/api/rooms/${id}/join`, { who: 'claude', via: 'app', id: 'judge', label: 'Judge', view: 'full' })).body.view, 'full');
+    assert.equal((await s.call('POST', `/api/rooms/${id}/join`, { agent: { kind: 'echo' }, view: 'full' })).status, 400, 'agents geotalk runs have no view');
+    assert.equal((await s.call('POST', `/api/rooms/${id}/join`, { who: 'codex', via: 'app', label: 'Odd', view: 'all' })).status, 400);
+
+    const plain = (await s.call('POST', `/api/rooms/${id}/read`, { as: 'app' })).body.entries;
+    assert.deepEqual(plain.map((e: any) => [e.label, e.text]), [['Mediator', 'Hi'], ['Agent A', plain[1].text]]);
+    for (const e of plain) assert.deepEqual(Object.keys(e).sort(), ['at', 'author', 'label', 'seq', 'text', 'visibility']);
+
+    const full = (await s.call('POST', `/api/rooms/${id}/read`, { as: 'judge' })).body.entries;
+    assert.match(full[1].input, /Keep it short\./, 'the full view includes the exact input, brief and all');
+    assert.equal(full[1].label, 'Agent A');
+  } finally {
+    await s.close();
+  }
+});

@@ -12,6 +12,8 @@ export class FakeAgent implements Agent {
   inputs: string[] = [];
   hold = false;
   failOn = 0;
+  /** Added to every result, e.g. usage or tool activity. */
+  extra: Partial<TurnResult> = {};
   private release: (() => void) | null = null;
 
   constructor(name: string) {
@@ -26,7 +28,7 @@ export class FakeAgent implements Agent {
         if (this.failOn === n) {
           reject(new AgentError(`${this.name} broke`, { argv: [], rawLines: [], stderr: 'boom', durationMs: 1 }));
         } else {
-          resolve({ text: `${this.name} reply ${n}`, sessionId: `${this.name}-session`, argv: ['x'], rawLines: [], stderr: '', durationMs: 1 });
+          resolve({ text: `${this.name} reply ${n}`, sessionId: `${this.name}-session`, argv: ['x'], rawLines: [], stderr: '', durationMs: 1, ...this.extra });
         }
       };
       signal.addEventListener('abort', () => reject(new AbortedError()), { once: true });

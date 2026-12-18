@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { basename, extname, join, resolve, sep } from 'node:path';
-import type { Agent, AgentKind } from './agents.ts';
+import type { Agent, AgentKind, AgentResume } from './agents.ts';
 import { archiveSummary, readArchive, type ArchivedLog } from './archive.ts';
 import { BoardRoom, type AgentSpec, type GuestSpec, type Hooks } from './board.ts';
 import type { AgentInfo } from './config.ts';
@@ -22,7 +22,7 @@ export interface BoardDeps {
   limits: { defaultTurnLimit: number; maxTurnLimit: number };
   talkOnlyArgs: Record<AgentKind, string[]>;
   /** Starts the agent process for a participant geotalk runs. */
-  makeAgent: (roomId: string, participant: Participant, sessionId?: string) => Agent;
+  makeAgent: (roomId: string, participant: Participant, resume?: AgentResume) => Agent;
   /** Path, version, flags and work folder, recorded in the log when an agent joins. */
   describeAgent: (roomId: string, participantId: string, kind: AgentKind) => Partial<AgentRecord>;
 }
@@ -97,7 +97,7 @@ export function createBoard(deps: BoardDeps) {
     return {
       log,
       onChange: broadcast,
-      makeAgent: (p, sessionId) => deps.makeAgent(id, p, sessionId),
+      makeAgent: (p, resume) => deps.makeAgent(id, p, resume),
       describeAgent: (pid, kind) => deps.describeAgent(id, pid, kind),
       maxTurnLimit: deps.limits.maxTurnLimit,
     };
@@ -278,7 +278,10 @@ export function createBoard(deps: BoardDeps) {
         case 'join': {
           const spec: AgentSpec | GuestSpec = body?.agent
             ? { ...agentSpec(body.agent, 'Agent'), id: optional(body.id, 40, 'id'), label: optional(body.label, 60, 'Label'), parent: optional(body.parent, 40, 'Parent') }
-            : { who: body?.who, via: body?.via, id: optional(body?.id, 40, 'id'), label: optional(body?.label, 60, 'Label'), parent: optional(body?.parent, 40, 'Parent') };
+            : { who: body?.who, via: body?.via, id: optional(body?.id, 40, 'id'), label: optional(body?.label, 60, 'Label'), parent: optional(body?.parent, 40, 'Parent'), view: body?.view };
+          if (body?.agent && body?.view !== undefined) {
+            throw new HttpError(400, 'A view is for participants that connect themselves; agents geotalk runs get the conversation as text.');
+          }
           json(res, 201, b.join(spec));
           return;
         }

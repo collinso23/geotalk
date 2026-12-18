@@ -38,6 +38,7 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
       {isReply && (
         <>
           {facts.length > 0 && <div className="msg-facts">{facts.join(' · ')}</div>}
+          {e.tools && <ToolCalls tools={e.tools} />}
           <details className="exact">
             <summary>Exact input sent</summary>
             <pre>{e.input}</pre>
@@ -51,5 +52,56 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
         </>
       )}
     </li>
+  );
+}
+
+type ToolActivity = NonNullable<Entry['tools']>;
+
+/**
+ * Tool calls seen in the CLI's own output: what actually ran, as opposed to
+ * what the agent says ran. Only you see this; other agents get the reply text.
+ */
+function ToolCalls({ tools }: { tools: ToolActivity }) {
+  const had =
+    tools.available === undefined ? '' : tools.available.length === 0 ? 'no tools were available' : `tools available: ${tools.available.join(', ')}`;
+  if (tools.calls.length === 0) {
+    return <div className="msg-tools">Tool calls in the CLI output: none{had ? ` (${had})` : ''}</div>;
+  }
+  const failed = tools.calls.filter((c) => c.error !== undefined).length;
+  return (
+    <details className="msg-tools has-calls">
+      <summary>
+        Tool calls in the CLI output: {tools.calls.map((c) => c.name).join(', ')}
+        {failed ? ` (${failed} failed)` : ''}
+      </summary>
+      <ol>
+        {tools.calls.map((c, i) => (
+          <li key={i}>
+            <strong>{c.name}</strong>
+            {c.input === undefined && c.output === undefined && c.error === undefined && <span className="hint"> (no details in the CLI output)</span>}
+            {c.input !== undefined && (
+              <>
+                <div className="exact-label">Input</div>
+                <pre>{c.input}</pre>
+              </>
+            )}
+            {c.error !== undefined ? (
+              <>
+                <div className="exact-label">Failed</div>
+                <pre>{c.error}</pre>
+              </>
+            ) : (
+              c.output !== undefined && (
+                <>
+                  <div className="exact-label">Output</div>
+                  <pre>{c.output || '(empty)'}</pre>
+                </>
+              )
+            )}
+          </li>
+        ))}
+      </ol>
+      {had && <div className="exact-label">{had[0].toUpperCase() + had.slice(1)}.</div>}
+    </details>
   );
 }

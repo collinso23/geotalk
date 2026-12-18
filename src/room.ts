@@ -4,7 +4,7 @@
 // Every change is written to the room's append-only log, and Room.apply
 // rebuilds the same state from those lines.
 
-import type { AgentKind, Usage } from './agents.ts';
+import type { AgentKind, ToolActivity, Usage } from './agents.ts';
 
 /**
  * The log format this code writes and can continue. A room log's first line
@@ -23,10 +23,17 @@ export type Via = 'page' | 'app' | 'geotalk' | 'fake';
 export type Visibility = 'room' | 'private';
 /** What geotalk saw (rule 4): the full output stream, the final reply only, or only what was posted. */
 export type Observed = 'stream' | 'reply' | 'post';
+/**
+ * What reading gives a participant that connects itself: the conversation only
+ * (who said what, and when), or every record you see on the page (exact inputs,
+ * tool calls, token counts, command arguments).
+ */
+export type View = 'conversation' | 'full';
 
 export const WHO: readonly Who[] = ['claude', 'codex', 'you', 'echo'];
 export const VIA: readonly Via[] = ['page', 'app', 'geotalk', 'fake'];
 export const VISIBILITY: readonly Visibility[] = ['room', 'private'];
+export const VIEWS: readonly View[] = ['conversation', 'full'];
 
 export interface EventLog {
   write(type: string, data: Record<string, unknown>): void;
@@ -58,6 +65,12 @@ export interface Participant {
   joinedAt: string;
   /** Present exactly when geotalk runs this participant. */
   agent?: AgentRecord;
+  /**
+   * Participants that connect themselves: what reading gives them (absent means
+   * conversation). You always get everything; agents geotalk runs get the
+   * conversation as text in their input.
+   */
+  view?: View;
 }
 
 export interface Entry {
@@ -71,10 +84,26 @@ export interface Entry {
   turn?: number;
   input?: string;
   usage?: Usage;
+  /** Tool calls seen in the CLI's output during this turn (absent on replies logged before this was recorded). */
+  tools?: ToolActivity;
   model?: string;
   durationMs?: number;
   argv?: string[];
 }
+
+/** An entry as the conversation view gives it: who said what, and when. */
+export interface ConversationEntry {
+  seq: number;
+  author: string;
+  /** The author's label, as other agents see it. */
+  label: string;
+  visibility: Visibility;
+  at: string;
+  text: string;
+}
+
+/** An entry as a read returns it: the conversation only, or the whole record plus the author's label. */
+export type ReadEntry = ConversationEntry | (Entry & { label: string });
 
 export interface JoinSpec {
   id?: string;
@@ -83,6 +112,7 @@ export interface JoinSpec {
   via: Via;
   parent?: string;
   agent?: AgentRecord;
+  view?: View;
 }
 
 /** invalid → 400, missing → 404, conflict → 409 at the HTTP layer. */
@@ -179,6 +209,8 @@ export class Room {
     if (!WHO.includes(spec.who)) throw new RoomError('invalid', `"who" must be one of: ${WHO.join(', ')}.`);
     if (!VIA.includes(spec.via)) throw new RoomError('invalid', `"via" must be one of: ${VIA.join(', ')}.`);
     if (spec.label !== undefined && typeof spec.label !== 'string') throw new RoomError('invalid', 'The label must be text.');
+    if (spec.view !== undefined && !VIEWS.includes(spec.view)) throw new RoomError('invalid', `"view" must be one of: ${VIEWS.join(', ')}.`);
+    if (spec.view !== undefined && spec.agent) throw new RoomError('invalid', 'A view is for participants that connect themselves; agents geotalk runs get the conversation as text.');
     const own = (spec.label ?? '').trim();
     if (own.length > 60) throw new RoomError('invalid', 'The label is too long (max 60 characters).');
     const parent = spec.parent === undefined || spec.parent === '' ? undefined : this.require(spec.parent);
@@ -188,6 +220,7 @@ export class Room {
     const participant: Participant = { id, who: spec.who, via: spec.via, label, joinedAt: new Date().toISOString() };
     if (parent) participant.parent = parent.id;
     if (spec.agent) participant.agent = spec.agent;
+    else if (id !== YOU) participant.view = spec.view ?? 'conversation';
     this.participants.push(participant);
     this.readUpTo[id] = 0;
     this.log.write('participant.joined', { participant });
@@ -245,6 +278,13 @@ export class Room {
       ...(options.turn !== undefined ? { turn: options.turn } : {}),
     });
     return entries;
+  }
+
+  /** An entry as `reader` gets it from a read: the whole record for you and for the full view, else the conversation only. */
+  asRead(reader: string, entry: Entry): ReadEntry {
+    const label = this.labelOf(entry.author);
+    if (reader === YOU || this.participant(reader)?.view === 'full') return { ...entry, label };
+    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text };
   }
 
   /** Applies one room line from a log. Returns false for lines that aren't room lines (or are malformed). */

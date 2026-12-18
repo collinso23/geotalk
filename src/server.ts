@@ -5,7 +5,7 @@ import { mkdirSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { CLAUDE_TALK_ONLY_ARGS, CODEX_TALK_ONLY_ARGS, ClaudeAgent, CodexAgent, EchoAgent, type Agent, type AgentKind } from './agents.ts';
+import { CLAUDE_TALK_ONLY_ARGS, CODEX_TALK_ONLY_ARGS, ClaudeAgent, CodexAgent, EchoAgent, type Agent, type AgentKind, type AgentResume } from './agents.ts';
 import { CODEX_FROM, describeAgents, loadConfig, PROJECT_ROOT } from './config.ts';
 import { createBoard } from './http.ts';
 import type { Participant } from './room.ts';
@@ -17,7 +17,7 @@ const TALK_ONLY_ARGS: Record<AgentKind, string[]> = { claude: CLAUDE_TALK_ONLY_A
 /** Each agent runs in its own empty folder, the same one every time: Claude Code files its sessions by working folder. */
 const workDir = (roomId: string, participantId: string) => join(config.workRoot, roomId, participantId);
 
-function makeAgent(roomId: string, p: Participant, sessionId?: string): Agent {
+function makeAgent(roomId: string, p: Participant, resume?: AgentResume): Agent {
   const kind = p.agent?.kind;
   const model = p.agent?.model ?? '';
   const cwd = workDir(roomId, p.id);
@@ -26,9 +26,9 @@ function makeAgent(roomId: string, p: Participant, sessionId?: string): Agent {
   if (kind !== 'echo' && !info?.available) throw new Error(`${info?.label ?? kind} was not found on this machine.`);
   switch (kind) {
     case 'claude':
-      return new ClaudeAgent(config.claudePath as string, cwd, model, config.turnTimeoutMs, sessionId);
+      return new ClaudeAgent(config.claudePath as string, cwd, model, config.turnTimeoutMs, resume);
     case 'codex':
-      return new CodexAgent(config.codexPath as string, cwd, model, config.turnTimeoutMs, sessionId);
+      return new CodexAgent(config.codexPath as string, cwd, model, config.turnTimeoutMs, resume);
     case 'echo':
       return new EchoAgent();
     default:

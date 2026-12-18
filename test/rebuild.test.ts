@@ -6,6 +6,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import type { Usage } from '../src/agents.ts';
 import { BoardRoom, type Hooks } from '../src/board.ts';
 import { JsonlLog, readLog } from '../src/log.ts';
 import { YOU, type LoggedEvent } from '../src/room.ts';
@@ -17,13 +18,13 @@ function restoreFrom(recorded: Recorded[]) {
     JSON.stringify(recorded.map((e, i) => ({ at: `2026-12-17T00:00:${String(i).padStart(2, '0')}.000Z`, type: e.type, ...e.data }))),
   );
   const agents: Record<string, FakeAgent> = {};
-  const made: { id: string; sessionId?: string }[] = [];
+  const made: { id: string; sessionId?: string; usageTotals?: Usage }[] = [];
   const written: Recorded[] = [];
   const b = BoardRoom.restore('t1', logged, {
     log: { write: (type, data) => written.push({ type, data }) },
     onChange: () => {},
-    makeAgent: (p, sessionId) => {
-      made.push({ id: p.id, sessionId });
+    makeAgent: (p, resume) => {
+      made.push({ id: p.id, sessionId: resume?.sessionId, ...(resume?.usageTotals ? { usageTotals: resume.usageTotals } : {}) });
       return (agents[p.id] ??= new FakeAgent(`${p.id}2`));
     },
     maxTurnLimit: 30,
@@ -170,4 +171,29 @@ test('lines of an unknown type are ignored, and other formats are refused', asyn
   const future = events.map((e, i) => (i === 0 ? { ...e, data: { ...e.data, format: 3 } } : e));
   assert.throws(() => restoreFrom(future), /Not a format-2 room log/);
   assert.throws(() => restoreFrom([{ type: 'conversation.created', data: { id: 'x' } }]), /Not a format-2 room log/);
+});
+
+test("a reply keeps the tool calls seen in the CLI's output, and a rebuilt room continues from each agent's running totals", async () => {
+  const { b, agents, events } = setup({ turnLimit: 2 });
+  const tools = { available: [], calls: [{ name: 'list_mcp_resources', input: '{}', output: '{"resources":[]}' }] };
+  agents.A.extra = { tools, usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 1 }, usageTotals: { inputTokens: 50, cachedInputTokens: 40, outputTokens: 5 } };
+  // B stands for a line logged before usageTotals existed: Codex's usage was then its running total.
+  agents.B.extra = { usage: { inputTokens: 70, cachedInputTokens: 60, outputTokens: 7 } };
+  b.post(YOU, 'Opening');
+  await b.settled();
+
+  const replyA = b.room.entries.find((e) => e.author === 'A');
+  assert.deepEqual(replyA?.tools, tools);
+  assert.equal(b.room.entries.find((e) => e.author === 'B')?.tools, undefined);
+  assert.deepEqual(events.find((e) => e.type === 'turn.completed' && e.data.participant === 'A')?.data.usageTotals, { inputTokens: 50, cachedInputTokens: 40, outputTokens: 5 });
+
+  const r = restoreFrom(events);
+  assert.deepEqual(r.b.room.entries.find((e) => e.author === 'A')?.tools, tools);
+  r.b.post(YOU, 'More');
+  r.b.resume(4);
+  await r.b.settled();
+  assert.deepEqual(r.made, [
+    { id: 'A', sessionId: 'A-session', usageTotals: { inputTokens: 50, cachedInputTokens: 40, outputTokens: 5 } },
+    { id: 'B', sessionId: 'B-session', usageTotals: { inputTokens: 70, cachedInputTokens: 60, outputTokens: 7 } },
+  ]);
 });

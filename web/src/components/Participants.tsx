@@ -22,6 +22,7 @@ export function Participants({ room, boot, onUpdate }: Props) {
               {p.who} · {VIA_TEXT[p.via]}
               {p.agent ? ` · ${p.agent.kind}${p.agent.model ? ` (${p.agent.model})` : ''}` : ''}
               {p.parent ? ` · under ${labelOf(room, p.parent)}` : ''}
+              {!p.agent && p.id !== 'you' ? ` · reads ${p.view === 'full' ? 'everything' : 'the conversation'}` : ''}
             </span>
             <span className="hint marker">
               {p.id === 'you'
@@ -48,6 +49,7 @@ function JoinForm({ room, boot, onUpdate }: Props) {
   const [brief, setBrief] = useState('');
   const [who, setWho] = useState('codex');
   const [via, setVia] = useState('app');
+  const [view, setView] = useState<'conversation' | 'full'>('conversation');
   const [label, setLabel] = useState('');
   const [parent, setParent] = useState('');
   const [error, setError] = useState('');
@@ -59,7 +61,7 @@ function JoinForm({ room, boot, onUpdate }: Props) {
     setBusy(true);
     try {
       const common = { label: label.trim() || undefined, parent: parent || undefined };
-      const body = mode === 'agent' ? { ...common, agent: { kind, model: model.trim(), brief } } : { ...common, who, via };
+      const body = mode === 'agent' ? { ...common, agent: { kind, model: model.trim(), brief } } : { ...common, who, via, view };
       await api<Participant>(`/api/rooms/${room.id}/join`, body);
       onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}`));
       setLabel('');
@@ -144,6 +146,15 @@ function JoinForm({ room, boot, onUpdate }: Props) {
           </select>
         </label>
       </div>
+      {mode === 'guest' && (
+        <label>
+          What it gets when it reads
+          <select value={view} onChange={(e) => setView(e.target.value as typeof view)}>
+            <option value="conversation">The conversation: who said what, and when</option>
+            <option value="full">Everything you see: exact inputs, tool calls, token counts</option>
+          </select>
+        </label>
+      )}
       {mode === 'agent' && (
         <label>
           Brief (optional)
