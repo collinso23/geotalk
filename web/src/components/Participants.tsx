@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
 import { colorOf, fmtTime, labelOf, VIA_TEXT } from '../format.ts';
+import { ModelPicker } from './ModelPicker.tsx';
 import type { Boot, Participant, RoomSnapshot } from '../types.ts';
 
 interface Props {
@@ -88,7 +89,13 @@ function JoinForm({ room, boot, onUpdate }: Props) {
           <>
             <label>
               Agent
-              <select value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>
+              <select
+                value={kind}
+                onChange={(e) => {
+                  setKind(e.target.value as typeof kind);
+                  setModel('');
+                }}
+              >
                 {boot.agents.map((a) => (
                   <option key={a.kind} value={a.kind} disabled={!a.available}>
                     {a.available ? a.label : `${a.label} (not found)`}
@@ -96,10 +103,7 @@ function JoinForm({ room, boot, onUpdate }: Props) {
                 ))}
               </select>
             </label>
-            <label>
-              Model
-              <input value={model} placeholder="default" onChange={(e) => setModel(e.target.value)} />
-            </label>
+            <ModelPicker key={kind} agent={boot.agents.find((a) => a.kind === kind)} value={model} onChange={setModel} />
           </>
         ) : (
           <>

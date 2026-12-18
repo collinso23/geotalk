@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
 import { letter } from '../format.ts';
 import type { Boot, RoomSnapshot } from '../types.ts';
+import { ModelPicker } from './ModelPicker.tsx';
 
 interface Row {
   key: number;
@@ -73,7 +74,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
                 <div className="row">
                   <label>
                     Agent
-                    <select value={r.kind} onChange={(e) => update(r.key, { kind: e.target.value })}>
+                    <select value={r.kind} onChange={(e) => update(r.key, { kind: e.target.value, model: '' })}>
                       {boot.agents.map((a) => (
                         <option key={a.kind} value={a.kind} disabled={!a.available} title={a.version ? `${a.version}\n${a.path}` : undefined}>
                           {a.available ? a.label : `${a.label} (not found)`}
@@ -81,10 +82,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
                       ))}
                     </select>
                   </label>
-                  <label>
-                    Model
-                    <input value={r.model} placeholder="default" onChange={(e) => update(r.key, { model: e.target.value })} />
-                  </label>
+                  <ModelPicker key={r.kind} agent={boot.agents.find((a) => a.kind === r.kind)} value={r.model} onChange={(model) => update(r.key, { model })} />
                 </div>
                 <label>
                   Brief (optional)

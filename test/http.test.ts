@@ -14,9 +14,9 @@ import { PROJECT_ROOT } from '../src/config.ts';
 import { createBoard } from '../src/http.ts';
 
 const AGENTS: AgentInfo[] = [
-  { kind: 'claude', label: 'Claude Code', path: null, version: null, available: false },
-  { kind: 'codex', label: 'Codex', path: null, version: null, available: false },
-  { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true },
+  { kind: 'claude', label: 'Claude Code', path: null, version: null, available: false, models: [] },
+  { kind: 'codex', label: 'Codex', path: null, version: null, available: false, models: [] },
+  { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true, models: [] },
 ];
 
 async function startBoard(runsDir: string) {

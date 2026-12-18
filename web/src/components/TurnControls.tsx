@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { api, errorText } from '../api.ts';
 import { labelOf } from '../format.ts';
 import type { Boot, RoomSnapshot } from '../types.ts';
@@ -19,20 +19,27 @@ function Control({ enabled, onPress, className, children }: { enabled: boolean; 
 
 /** Pause, resume, stop and the turn limit, for rooms with agents geotalk runs. */
 export function TurnControls({ room, boot, onUpdate }: { room: RoomSnapshot; boot: Boot; onUpdate: (room: RoomSnapshot) => void }) {
-  const [limit, setLimit] = useState(room.settings.turnLimit);
-  const [editing, setEditing] = useState(false);
+  // What you've typed into the turn limit field, kept until Set or Resume
+  // succeeds. While it's null the field shows the room's current limit.
+  // (It used to reset when the field lost focus, and a mouse click on Set
+  // takes focus first, so Set sent the old value.)
+  const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState('');
-  useEffect(() => {
-    if (!editing) setLimit(room.settings.turnLimit);
-  }, [room.settings.turnLimit, editing]);
+  const limit = draft ?? String(room.settings.turnLimit);
 
   async function act(action: string, body: object = {}) {
     try {
       onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}/${action}`, body));
       setError('');
+      return true;
     } catch (err) {
       setError(errorText(err));
+      return false;
     }
+  }
+
+  async function applyLimit(action: 'limit' | 'resume') {
+    if (await act(action, { turnLimit: Number(limit) })) setDraft(null);
   }
 
   const next = room.active
@@ -57,7 +64,7 @@ export function TurnControls({ room, boot, onUpdate }: { room: RoomSnapshot; boo
         <Control enabled={room.status === 'running'} onPress={() => act('pause')}>
           Pause
         </Control>
-        <Control enabled={HALTED.includes(room.status) || room.status === 'pausing'} onPress={() => act('resume', { turnLimit: limit })}>
+        <Control enabled={HALTED.includes(room.status) || room.status === 'pausing'} onPress={() => applyLimit('resume')}>
           {room.status === 'pausing' ? 'Cancel pause' : 'Resume'}
         </Control>
         <Control
@@ -79,11 +86,12 @@ export function TurnControls({ room, boot, onUpdate }: { room: RoomSnapshot; boo
             step={1}
             value={limit}
             disabled={room.status === 'stopped'}
-            onFocus={() => setEditing(true)}
-            onBlur={() => setEditing(false)}
-            onChange={(e) => setLimit(Number(e.target.value))}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') applyLimit('limit');
+            }}
           />
-          <Control enabled={room.status !== 'stopped'} onPress={() => act('limit', { turnLimit: limit })}>
+          <Control enabled={room.status !== 'stopped'} onPress={() => applyLimit('limit')}>
             Set
           </Control>
         </span>

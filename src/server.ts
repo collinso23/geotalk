@@ -59,6 +59,7 @@ server.listen(config.port, '127.0.0.1', () => {
     const from = a.from ? `, from ${a.from}` : '';
     console.log(`  ${a.label}: ${a.available ? `${a.version} (${a.path}${from})` : a.path ? `did not run (${a.path}${from})` : 'not found'}`);
     if (a.kind !== 'codex') continue;
+    if (a.available) console.log(`    Models: ${a.models.length ? a.models.map((m) => m.id).join(', ') : 'none listed (codex debug models failed); type a name under Other'}`);
     // The other copies the search found, so an old build left behind is easy to spot.
     for (const c of config.codexSearch.candidates.filter((x) => x !== config.codexSearch.chosen)) {
       console.log(`    Not used: ${c.version ?? 'did not run'} (${c.path}, from ${CODEX_FROM[c.source]})`);

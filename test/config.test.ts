@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compareVersions, findCodex, type CodexLookup } from '../src/config.ts';
+import { compareVersions, findCodex, parseCodexModels, type CodexLookup } from '../src/config.ts';
 
 const STORE = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5555.0_x64__fake\\app\\resources\\codex.exe';
 const OLD_A = 'C:\\Users\\you\\AppData\\Local\\OpenAI\\Codex\\bin\\aaaa\\codex.exe';
@@ -115,4 +115,23 @@ test('versions compare number by number, and a release comes after its pre-relea
   }
   assert.equal(compareVersions('codex-cli 0.178.0-alpha.5', 'codex 0.178.0-alpha.5'), 0);
   assert.equal(compareVersions(null, null), 0);
+});
+
+test("Codex's model list keeps the models its picker shows, in its order, by exact name", () => {
+  // Shaped like `codex debug models` output (0.178), cut down to the fields read.
+  const json = JSON.stringify({
+    models: [
+      { slug: 'gpt-6-luna', display_name: 'GPT-6-Luna', description: 'Fast and affordable model for easier tasks.', visibility: 'list', priority: 9 },
+      { slug: 'gpt-reserve', display_name: 'GPT-Reserve', visibility: 'hide', priority: 4 },
+      { slug: 'gpt-6.3-astra', display_name: 'GPT-6.3-Astra', description: 'Our most capable and intuitive model.', visibility: 'list', priority: 1 },
+      { slug: 'no-display-name', visibility: 'list', priority: 20 },
+      { display_name: 'No slug', visibility: 'list', priority: 0 },
+    ],
+  });
+  assert.deepEqual(parseCodexModels(json), [
+    { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra', description: 'Our most capable and intuitive model.' },
+    { id: 'gpt-6-luna', label: 'GPT-6-Luna', description: 'Fast and affordable model for easier tasks.' },
+    { id: 'no-display-name', label: 'no-display-name' },
+  ]);
+  assert.deepEqual(parseCodexModels('{"something":"else"}'), []);
 });

@@ -55,7 +55,7 @@ export function RoomView({ room, boot, announce, onUpdate }: Props) {
         <h2 id="room-h" tabIndex={-1} ref={heading}>
           {room.title}
         </h2>
-        {hasAgents ? <TurnControls room={room} boot={boot} onUpdate={onUpdate} /> : <p className="reason">{room.statusReason}</p>}
+        {hasAgents ? <TurnControls key={room.id} room={room} boot={boot} onUpdate={onUpdate} /> : <p className="reason">{room.statusReason}</p>}
         <p className="hint">
           Log: {boot.runsDir}\{room.id}.jsonl · created {fmtWhen(room.createdAt)}
           {room.restored ? ' · rebuilt from its log after a server restart' : ''}

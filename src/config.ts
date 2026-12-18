@@ -29,6 +29,60 @@ export interface AgentInfo {
   available: boolean;
   /** Where the path came from, in plain words (Codex only for now). */
   from?: string;
+  /** Models to offer in the page's menu, best first. Empty: none known (you can still type a name). */
+  models: ModelOption[];
+  /** Where that list came from, in plain words. */
+  modelsFrom?: string;
+}
+
+/** One model in the page's menu. `id` is passed to the CLI exactly as written. */
+export interface ModelOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+/**
+ * Claude Code has no command that lists models. These are the aliases
+ * `claude --help` names (plus haiku, checked by hand on 2.1.340); each one
+ * means the latest model of that family. A full name such as claude-opus-5-5
+ * still works through "Other".
+ */
+export const CLAUDE_MODELS: ModelOption[] = [
+  { id: 'fable', label: 'Fable (latest)' },
+  { id: 'opus', label: 'Opus (latest)' },
+  { id: 'sonnet', label: 'Sonnet (latest)' },
+  { id: 'haiku', label: 'Haiku (latest)' },
+];
+
+/**
+ * Reads the JSON that `codex debug models` prints: the models Codex shows in
+ * its own picker (visibility "list"), in its order. Codex model names are
+ * exact and case sensitive (gpt-6-luna works; GPT-6-Luna and luna don't).
+ */
+export function parseCodexModels(json: string): ModelOption[] {
+  const data = JSON.parse(json) as { models?: unknown };
+  if (!Array.isArray(data.models)) return [];
+  return data.models
+    .filter((m): m is { slug: string; display_name?: unknown; description?: unknown; visibility?: unknown; priority?: unknown } =>
+      typeof m?.slug === 'string' && m.visibility === 'list',
+    )
+    .sort((a, b) => Number(a.priority ?? Infinity) - Number(b.priority ?? Infinity))
+    .map((m) => ({
+      id: m.slug,
+      label: typeof m.display_name === 'string' && m.display_name ? m.display_name : m.slug,
+      ...(typeof m.description === 'string' && m.description ? { description: m.description } : {}),
+    }));
+}
+
+/** Asks Codex for its model list. Makes no model call. An empty list if it fails. */
+function codexModels(exe: string | null): ModelOption[] {
+  if (!exe) return [];
+  try {
+    return parseCodexModels(execFileSync(exe, ['debug', 'models'], { encoding: 'utf8', timeout: 20_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }));
+  } catch {
+    return [];
+  }
 }
 
 export const PROJECT_ROOT = join(import.meta.dirname, '..');
@@ -237,16 +291,27 @@ function versionOf(exe: string | null): string | null {
 export function describeAgents(config: Config): AgentInfo[] {
   const claudeVersion = versionOf(config.claudePath);
   const codex = config.codexSearch.chosen; // its version was read while searching
+  const codexAvailable = Boolean(config.codexPath && codex?.version);
   return [
-    { kind: 'claude', label: 'Claude Code', path: config.claudePath, version: claudeVersion, available: Boolean(config.claudePath && claudeVersion) },
+    {
+      kind: 'claude',
+      label: 'Claude Code',
+      path: config.claudePath,
+      version: claudeVersion,
+      available: Boolean(config.claudePath && claudeVersion),
+      models: CLAUDE_MODELS,
+      modelsFrom: 'the aliases claude --help names',
+    },
     {
       kind: 'codex',
       label: 'Codex',
       path: config.codexPath,
       version: codex?.version ?? null,
-      available: Boolean(config.codexPath && codex?.version),
+      available: codexAvailable,
       ...(codex ? { from: CODEX_FROM[codex.source] } : {}),
+      models: codexAvailable ? codexModels(config.codexPath) : [],
+      modelsFrom: 'codex debug models, at startup',
     },
-    { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true },
+    { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true, models: [] },
   ];
 }
