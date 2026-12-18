@@ -3,6 +3,5 @@
   "claudePath": "C:\\Users\\you\\.local\\bin\\claude.exe",
   "codexPath": "C:\\path\\to\\codex.exe",
   "turnTimeoutMs": 600000,
-  "maxTurnLimit": 30,
   "defaultTurnLimit": 10
 }

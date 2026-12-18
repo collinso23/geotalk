@@ -24,7 +24,7 @@ async function startBoard(runsDir: string) {
     runsDir,
     pageDir: join(runsDir, 'no-page-here'),
     agentInfo: AGENTS,
-    limits: { defaultTurnLimit: 4, maxTurnLimit: 30 },
+    limits: { defaultTurnLimit: 4 },
     talkOnlyArgs: { claude: [], codex: [], echo: [] },
     makeAgent: () => new EchoAgent(0),
     describeAgent: (roomId, pid) => ({ workDir: join(runsDir, 'work', roomId, pid) }),
@@ -204,6 +204,32 @@ test('reading through the route gives each participant its own view', async () =
     const full = (await s.call('POST', `/api/rooms/${id}/read`, { as: 'judge' })).body.entries;
     assert.match(full[1].input, /Keep it short\./, 'the full view includes the exact input, brief and all');
     assert.equal(full[1].label, 'Agent A');
+  } finally {
+    await s.close();
+  }
+});
+
+test('the "more" route runs N more turns from where the room is', async () => {
+  const s = await startBoard(tempRuns());
+  try {
+    const id = (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }, { kind: 'echo' }], turnLimit: 2, opening: 'Go' })).body.id;
+    const until = async (turns: number) => {
+      let room: any;
+      for (let i = 0; i < 100; i++) {
+        room = (await s.call('GET', `/api/rooms/${id}`)).body;
+        if (room.status === 'finished' && room.turnsUsed === turns) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return room;
+    };
+    assert.equal((await until(2)).status, 'finished');
+    const more = await s.call('POST', `/api/rooms/${id}/more`, { turns: 3 });
+    assert.equal(more.status, 200);
+    assert.equal(more.body.settings.turnLimit, 5);
+    const room = await until(5);
+    assert.deepEqual([room.status, room.turnsUsed], ['finished', 5]);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/more`, { turns: 0 })).status, 400);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/more`, {})).status, 400);
   } finally {
     await s.close();
   }

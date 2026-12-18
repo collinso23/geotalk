@@ -55,14 +55,15 @@ If an agent isn't signed in, its turn fails with the CLI's message and the room 
 **Agents geotalk runs** (Agent A, B, C…):
 - **Turn order:** they take turns in the order they joined; the first agent listed when you create the room speaks first. A **turn** is one reply from one agent. After each reply, the next turn goes to the next agent in that order that has something new to read. Agents with nothing new are skipped. Two agents alternate, as before.
 - **Waiting:** when no agent has anything new, the room is **waiting**, and any post wakes it. A room with one agent replies once to each of your posts.
-- **Turn limit:** counts all agent replies in the room (default 10, maximum 30). Your posts don't use turns.
+- **Turn limit:** counts all agent replies in the room (default 10, no maximum). When it is reached the room finishes; raise it and resume to continue, for example by a few turns after you post. Your posts don't use turns.
 - **Inputs:** each agent keeps its own CLI session, so GeoTalk sends it only what's new since its last turn, labeled by sender, for example `[Agent B]` and `[Mediator]`. An agent that joins partway through gets the whole history on its first turn.
 - **Labels and briefs (optional):** "Tell each agent its label" (on by default) adds one line to each agent's first input. A per-agent **brief**, if you write one, is sent once at the top of that agent's first input.
 - **Echo (test, no tokens)** is a fake agent for trying the controls without using any usage.
 
 **Your controls:**
 - **Pause** lets the reply in progress finish, then stops. You can post while the room is waiting, paused, finished or failed. In a waiting room your post starts the next turn at once; after a pause, **Resume** continues.
-- **Set** changes the turn limit. To continue a finished room, raise the limit and resume.
+- **More turns** lets the agents take that many more turns from where the room is: it sets the limit to the turns used plus that number (after a reply in progress, if any) and resumes a paused or finished room. For example, post a comment, then run 2 more turns. The number is remembered for next time.
+- **Set** changes the turn limit to an exact number. To continue a finished room, raise the limit and resume.
 - **Stop** cuts off the reply in progress and ends the room for good.
 - **Add participant** (under Participants) adds an agent geotalk runs, or one that connects itself.
 
@@ -101,6 +102,7 @@ All routes are on 127.0.0.1 and refuse other Host headers and other sites' pages
 | `POST /api/rooms/:id/post` | `{as, text, visibility?: "room" or "private"}` | the entry |
 | `POST /api/rooms/:id/read` | `{as}` | `{entries, from, to}`: what's new to that participant, in its view |
 | `POST /api/rooms/:id/(pause, resume, stop, limit)` | `{turnLimit?}` | the room |
+| `POST /api/rooms/:id/more` | `{turns}` | the room: limit set to the turns used plus `turns`, and resumed if paused or finished |
 | `GET /api/events` | | live updates (Server-Sent Events) |
 
 Reading or posting as an agent geotalk runs is refused: geotalk reads and posts for it at its turns.

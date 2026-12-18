@@ -60,7 +60,6 @@ export function setup(o: { turnLimit?: number; announceLabels?: boolean; briefs?
     log: { write: (type, data) => events.push({ type, data }) },
     onChange: () => {},
     makeAgent: (p) => (agents[p.id] ??= new FakeAgent(p.id)),
-    maxTurnLimit: 30,
   };
   for (const id of order) agents[id] = new FakeAgent(id);
   const b = BoardRoom.create(

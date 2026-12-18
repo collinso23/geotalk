@@ -65,7 +65,6 @@ export interface Hooks {
   makeAgent: (participant: Participant, resume?: AgentResume) => Agent;
   /** Where and how the agent runs (path, version, flags, work folder), recorded when it joins. */
   describeAgent?: (participantId: string, kind: AgentKind) => Partial<AgentRecord>;
-  maxTurnLimit: number;
 }
 
 /** Statuses from which you may resume. */
@@ -116,7 +115,7 @@ export class BoardRoom {
     hooks: Hooks,
   ): BoardRoom {
     const settings: Settings = {
-      turnLimit: checkLimit(options.settings.turnLimit, hooks.maxTurnLimit),
+      turnLimit: checkLimit(options.settings.turnLimit),
       announceLabels: options.settings.announceLabels !== false,
     };
     const title = (options.title ?? '').trim().slice(0, 100);
@@ -304,14 +303,29 @@ export class BoardRoom {
     this.active?.controller.abort();
   }
 
-  setTurnLimit(n: number): void {
-    const limit = checkLimit(n, this.hooks.maxTurnLimit);
+  /** `note` is added to the log line, e.g. how many more turns you asked for. */
+  setTurnLimit(n: number, note: Record<string, unknown> = {}): void {
+    const limit = checkLimit(n);
     if (limit < this.turnsUsed) throw new RoomError('invalid', `The limit can't be below the ${this.turnsUsed} turns already used.`);
     if (limit === this.settings.turnLimit) return;
     this.noteReopen();
-    this.hooks.log.write('settings.changed', { turnLimit: { from: this.settings.turnLimit, to: limit } });
+    this.hooks.log.write('settings.changed', { turnLimit: { from: this.settings.turnLimit, to: limit }, ...note });
     this.settings.turnLimit = limit;
     this.changed();
+  }
+
+  /**
+   * Lets the agents take `n` more turns from here: the limit becomes the turns
+   * used so far plus `n`, counted after a reply in progress if there is one.
+   * A paused, finished or failed room then resumes (a pausing one carries on).
+   * A waiting room starts when someone posts.
+   */
+  runMore(n: number): void {
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (!Number.isSafeInteger(n) || n < 1) throw new RoomError('invalid', 'The number of turns must be a whole number, 1 or more.');
+    const from = this.turnsUsed + (this.active ? 1 : 0);
+    this.setTurnLimit(from + n, { more: n });
+    if (HALTED.includes(this.status) || this.status === 'pausing') this.resume();
   }
 
   // ---- state for the page -----------------------------------------------------
@@ -515,9 +529,10 @@ export class BoardRoom {
 export type RoomSnapshot = ReturnType<BoardRoom['snapshot']>;
 export type RoomSummary = ReturnType<BoardRoom['summary']>;
 
-function checkLimit(n: number, max: number): number {
-  if (!Number.isInteger(n) || n < 1 || n > max) {
-    throw new RoomError('invalid', `The turn limit must be a whole number from 1 to ${max}.`);
+/** A room's turn limit: any whole number from 1 up. There is no maximum; you choose how far a room may run. */
+function checkLimit(n: number): number {
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new RoomError('invalid', 'The turn limit must be a whole number, 1 or more.');
   }
   return n;
 }

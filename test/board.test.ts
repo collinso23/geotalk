@@ -134,10 +134,21 @@ test('a finished room continues only after raising the limit', async () => {
   assert.deepEqual(authors(b), ['you', 'A', 'B', 'you', 'A', 'B']);
 });
 
-test('turn limits are validated', () => {
-  assert.throws(() => setup({ turnLimit: 0 }), /from 1 to 30/);
-  assert.throws(() => setup({ turnLimit: 31 }), /from 1 to 30/);
-  assert.throws(() => setup({ turnLimit: 2.5 }), /from 1 to 30/);
+test('a turn limit is any whole number from 1 up, with no maximum', () => {
+  assert.throws(() => setup({ turnLimit: 0 }), /1 or more/);
+  assert.throws(() => setup({ turnLimit: 2.5 }), /1 or more/);
+  assert.equal(setup({ turnLimit: 500 }).b.settings.turnLimit, 500);
+  const { b } = setup({ turnLimit: 2 });
+  b.setTurnLimit(1000);
+  assert.equal(b.settings.turnLimit, 1000);
+});
+
+test('a room runs past 30 turns when its limit is higher, then finishes at it', async () => {
+  const { b } = setup({ turnLimit: 40 });
+  b.post(YOU, 'Opening');
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  assert.equal(b.turnsUsed, 40);
 });
 
 test('the log records the room in order, including each agent read', async () => {
@@ -256,4 +267,51 @@ test('a room with no agents stays waiting and writes no status lines', () => {
   assert.equal(b.status, 'waiting');
   assert.equal(events.filter((e) => e.type === 'status').length, 0);
   assert.equal(b.room.title, 'Plan');
+});
+
+// ---- "run N more turns" -------------------------------------------------------
+
+test('"run N more turns" sets the limit to the turns used plus N, logs it, and resumes', async () => {
+  const { b, events } = setup({ turnLimit: 2 });
+  b.post(YOU, 'Opening');
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  b.post(YOU, 'A comment from the mediator.');
+  b.runMore(2);
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  assert.equal(b.turnsUsed, 4);
+  assert.equal(b.settings.turnLimit, 4);
+  assert.deepEqual(authors(b), ['you', 'A', 'B', 'you', 'A', 'B']);
+  assert.deepEqual(events.findLast((e) => e.type === 'settings.changed')?.data, { turnLimit: { from: 2, to: 4 }, more: 2 });
+  assert.throws(() => b.runMore(0), /1 or more/);
+  assert.throws(() => b.runMore(1.5), /1 or more/);
+});
+
+test('"run N more turns" during a reply counts from after that reply', async () => {
+  const { b, agents } = setup({ turnLimit: 10 });
+  agents.A.hold = true;
+  b.post(YOU, 'Opening');
+  await until(() => agents.A.waiting);
+  b.runMore(1);
+  assert.equal(b.settings.turnLimit, 2, 'the reply in progress, then one more');
+  agents.A.finish();
+  await b.settled();
+  assert.equal(b.turnsUsed, 2);
+  assert.equal(b.status, 'finished');
+});
+
+test('"run N more turns" carries on a room that was pausing, and is refused once stopped', async () => {
+  const { b, agents } = setup({ turnLimit: 10 });
+  agents.A.hold = true;
+  b.post(YOU, 'Opening');
+  await until(() => agents.A.waiting);
+  b.pause();
+  b.runMore(1);
+  assert.equal(b.status, 'running');
+  agents.A.finish();
+  await b.settled();
+  assert.equal(b.turnsUsed, 2);
+  b.stop();
+  assert.throws(() => b.runMore(2), /stopped/);
 });

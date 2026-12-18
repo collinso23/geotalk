@@ -35,7 +35,7 @@ test('a current-format room log opens in the viewer too', async () => {
   const b = BoardRoom.create(
     'r',
     { title: 'Viewer check', settings: { turnLimit: 2, announceLabels: true }, agents: [{ kind: 'echo' }, { kind: 'echo' }] },
-    { log: new JsonlLog(file), onChange: () => {}, makeAgent: (p) => new FakeAgent(p.id), maxTurnLimit: 30 },
+    { log: new JsonlLog(file), onChange: () => {}, makeAgent: (p) => new FakeAgent(p.id) },
   );
   b.post(YOU, 'Opening');
   await b.settled();

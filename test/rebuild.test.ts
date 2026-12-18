@@ -27,7 +27,6 @@ function restoreFrom(recorded: Recorded[]) {
       made.push({ id: p.id, sessionId: resume?.sessionId, ...(resume?.usageTotals ? { usageTotals: resume.usageTotals } : {}) });
       return (agents[p.id] ??= new FakeAgent(`${p.id}2`));
     },
-    maxTurnLimit: 30,
   });
   return { b, agents, made, written };
 }
@@ -150,7 +149,7 @@ test('rooms of every shape are rebuilt from their own log files', async () => {
   };
   for (const [name, act] of Object.entries(shapes)) {
     const file = join(dir, `${name.replace(/\W+/g, '-')}.jsonl`);
-    const hooks = (log: JsonlLog): Hooks => ({ log, onChange: () => {}, makeAgent: (p) => new FakeAgent(p.id), maxTurnLimit: 30 });
+    const hooks = (log: JsonlLog): Hooks => ({ log, onChange: () => {}, makeAgent: (p) => new FakeAgent(p.id) });
     const b = BoardRoom.create(name, { settings: { turnLimit: 6, announceLabels: true } }, hooks(new JsonlLog(file)));
     await act(b);
     const { events, skipped } = readLog(file);

@@ -13,7 +13,7 @@ function hint(room: RoomSnapshot): string {
     case 'paused':
       return `Goes to everyone in the room. ${next} replies first when you resume.`;
     case 'finished':
-      return 'Turn limit reached. You can post, raise the limit, then resume.';
+      return 'Turn limit reached. Post if you like, then use More turns to let the agents go on.';
     case 'failed':
       return `Resume retries ${next} with the same input.`;
     case 'stopped':

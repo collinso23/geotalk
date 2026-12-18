@@ -12,7 +12,7 @@ export type ParticipantView = RoomSnapshot['participants'][number];
 
 export interface Boot {
   agents: AgentInfo[];
-  limits: { defaultTurnLimit: number; maxTurnLimit: number };
+  limits: { defaultTurnLimit: number };
   runsDir: string;
 }
 

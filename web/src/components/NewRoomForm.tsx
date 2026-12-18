@@ -112,7 +112,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
       <div className="row">
         <label>
           Turn limit
-          <input type="number" min={1} max={boot.limits.maxTurnLimit} step={1} value={turnLimit} onChange={(e) => setTurnLimit(Number(e.target.value))} />
+          <input type="number" min={1} step={1} value={turnLimit} onChange={(e) => setTurnLimit(Number(e.target.value))} />
         </label>
       </div>
       <label className="check">

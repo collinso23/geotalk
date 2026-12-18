@@ -40,7 +40,7 @@ const board = createBoard({
   runsDir: config.runsDir,
   pageDir: join(PROJECT_ROOT, 'web', 'dist'),
   agentInfo,
-  limits: { defaultTurnLimit: config.defaultTurnLimit, maxTurnLimit: config.maxTurnLimit },
+  limits: { defaultTurnLimit: config.defaultTurnLimit },
   talkOnlyArgs: TALK_ONLY_ARGS,
   makeAgent,
   describeAgent: (roomId, participantId, kind) => {

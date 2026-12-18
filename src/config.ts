@@ -17,7 +17,6 @@ export interface Config {
   /** Agents run in empty folders under here, one per conversation and agent. */
   workRoot: string;
   turnTimeoutMs: number;
-  maxTurnLimit: number;
   defaultTurnLimit: number;
 }
 
@@ -274,7 +273,6 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
     runsDir: overrides.runsDir ?? join(PROJECT_ROOT, 'runs'),
     workRoot: overrides.workRoot ?? join(tmpdir(), 'geotalk-agents'),
     turnTimeoutMs: overrides.turnTimeoutMs ?? 10 * 60 * 1000,
-    maxTurnLimit: overrides.maxTurnLimit ?? 30,
     defaultTurnLimit: overrides.defaultTurnLimit ?? 10,
   };
 }

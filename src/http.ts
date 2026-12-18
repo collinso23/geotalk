@@ -19,7 +19,7 @@ export interface BoardDeps {
   /** The built page (web/dist). */
   pageDir: string;
   agentInfo: AgentInfo[];
-  limits: { defaultTurnLimit: number; maxTurnLimit: number };
+  limits: { defaultTurnLimit: number };
   talkOnlyArgs: Record<AgentKind, string[]>;
   /** Starts the agent process for a participant geotalk runs. */
   makeAgent: (roomId: string, participant: Participant, resume?: AgentResume) => Agent;
@@ -99,7 +99,6 @@ export function createBoard(deps: BoardDeps) {
       onChange: broadcast,
       makeAgent: (p, resume) => deps.makeAgent(id, p, resume),
       describeAgent: (pid, kind) => deps.describeAgent(id, pid, kind),
-      maxTurnLimit: deps.limits.maxTurnLimit,
     };
   }
 
@@ -270,7 +269,7 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|pause|resume|stop|limit)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|pause|resume|stop|limit|more)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
@@ -302,6 +301,9 @@ export function createBoard(deps: BoardDeps) {
           break;
         case 'limit':
           b.setTurnLimit(Number(body?.turnLimit));
+          break;
+        case 'more':
+          b.runMore(Number(body?.turns));
           break;
       }
       json(res, 200, b.snapshot());
