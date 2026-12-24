@@ -4,8 +4,7 @@ import type { Summary } from '../types.ts';
 export function RoomList({ summaries, selected, onSelect }: { summaries: Summary[]; selected: string | null; onSelect: (id: string) => void }) {
   const items = [...summaries].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   return (
-    <nav className="panel" aria-labelledby="rooms-h">
-      <h2 id="rooms-h">Rooms</h2>
+    <nav aria-labelledby="rooms-h">
       {items.length === 0 ? (
         <p className="hint">None yet. Saved rooms load from the logs when the server starts.</p>
       ) : (
@@ -34,6 +33,11 @@ export function RoomList({ summaries, selected, onSelect }: { summaries: Summary
           ))}
         </ul>
       )}
+      <details className="extras">
+        <summary>What this board can't see</summary>
+        <p className="hint">Each agent CLI adds its own system prompt, tool definitions and your user-level settings and memory before your text. Those aren't shown or logged.</p>
+        <p className="hint">Talk-only: tools are turned off as far as each CLI allows. The exact flags are in every log, and each reply shows the exact input it was sent.</p>
+      </details>
     </nav>
   );
 }

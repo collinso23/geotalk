@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { fmtTime, fmtWhen } from '../format.ts';
 import type { ArchivedLog } from '../types.ts';
 
@@ -10,18 +10,13 @@ function authorLabel(author: string): string {
 
 /** An older-format log, shown as it was saved. Nothing here can change it. */
 export function ArchiveView({ log, runsDir }: { log: ArchivedLog; runsDir: string }) {
-  const heading = useRef<HTMLHeadingElement>(null);
   const [showRaw, setShowRaw] = useState(false);
-  useEffect(() => heading.current?.focus({ preventScroll: true }), [log.id]);
   useEffect(() => setShowRaw(false), [log.id]);
   const authors = [...new Set(log.entries.map((e) => e.author).filter((a) => a !== 'mediator' && a !== 'you'))];
 
   return (
-    <article className="room" aria-labelledby="archive-h">
-      <div className="controls">
-        <h2 id="archive-h" tabIndex={-1} ref={heading}>
-          <span className="room-number">Room {log.number}</span> {log.title}
-        </h2>
+    <div className="room">
+      <div className="log-note">
         <p className="reason">
           <span className="badge readonly">read-only</span> Older log format ({log.format}). Geotalk shows it as it was saved and doesn't continue it.
         </p>
@@ -64,6 +59,6 @@ export function ArchiveView({ log, runsDir }: { log: ArchivedLog; runsDir: strin
           </ol>
         )}
       </details>
-    </article>
+    </div>
   );
 }

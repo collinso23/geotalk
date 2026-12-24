@@ -18,7 +18,8 @@
   --ok: #1f7a43;
   --warn: #9a6a00;
   --bad: #b3261e;
-  --radius: 8px;
+  --radius: 6px;
+  --lift: 0 2px 10px rgb(0 0 0 / 0.12);
   color-scheme: light dark;
 }
 
@@ -43,6 +44,7 @@
     --ok: #5fd08e;
     --warn: #e7c25a;
     --bad: #ff8a80;
+    --lift: 0 2px 14px rgb(0 0 0 / 0.45);
   }
 }
 
@@ -59,54 +61,108 @@ h1, h2, h3 { margin: 0; }
 h1 { font-size: 18px; letter-spacing: 0.01em; }
 h2 { font-size: 14px; margin-bottom: 10px; }
 h3 { font-size: 13px; margin-bottom: 8px; }
-.room h2 { font-size: 16px; margin-bottom: 6px; }
 h2:focus, h3:focus, main:focus { outline: none; }
 
 button, input, select, textarea { font: inherit; color: inherit; }
 
+/* --- The top bar --- */
 .top {
   position: sticky;
   top: 0;
-  z-index: 5;
+  z-index: 20;
   display: flex;
-  align-items: baseline;
-  gap: 12px;
-  padding: 12px 20px;
+  align-items: center;
+  gap: 8px;
+  height: 52px; /* BAR in panels/Panels.tsx */
+  padding: 0 12px 0 16px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
-.top .sub { color: var(--muted); font-size: 13px; }
-.live { margin-left: auto; font-size: 12px; color: var(--muted); }
+.top > * { flex: none; white-space: nowrap; }
+.top .sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; margin-left: 4px; color: var(--muted); font-size: 13px; }
+.live { margin-left: auto; margin-right: 8px; font-size: 12px; color: var(--muted); }
 .live.on { color: var(--ok); }
 .live.off { color: var(--warn); }
-
-.layout {
-  display: grid;
-  grid-template-columns: minmax(300px, 360px) 1fr;
-  gap: 20px;
-  padding: 20px;
-  align-items: start;
+.menu { position: relative; }
+.popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 190px;
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: var(--lift);
 }
+.popover label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.popover .lock { padding-top: 8px; border-top: 1px solid var(--line); }
+.popover button { margin-top: 4px; }
 
-@media (max-width: 900px) {
-  .layout { grid-template-columns: 1fr; }
+/* --- The panels: frames owned by panels/Panels.tsx --- */
+[hidden] { display: none !important; }
+/* clip, not hidden: moving focus must not scroll the area sideways. */
+.desk.floating { position: fixed; inset: 52px 0 0; overflow: clip; }
+.desk.floating .frame { position: absolute; }
+.desk.stacked { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
+.frame {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
 }
+.floating .frame { box-shadow: var(--lift); }
+.frame-head { flex: none; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 6px 0 12px; user-select: none; -webkit-user-select: none; }
+.frame-head.movable { cursor: grab; touch-action: none; }
+.frame-head.movable:active { cursor: grabbing; }
+.frame-title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 400 12px/1.4 Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+/* A room's own name is easier to read as you wrote it. */
+.frame-main .frame-title { font-size: 15px; letter-spacing: 0.04em; text-transform: none; color: var(--ink); }
+.frame-buttons { flex: none; display: flex; opacity: 0.6; transition: opacity 0.2s; }
+.frame:hover .frame-buttons, .frame:focus-within .frame-buttons { opacity: 1; }
+.frame-buttons button { min-width: 24px; height: 24px; padding: 0 4px; border: 0; background: none; color: var(--muted); font-size: 14px; line-height: 1; }
+.frame-buttons button:hover { color: var(--accent); }
+.frame-buttons .frame-move { cursor: inherit; font-size: 11px; }
+.frame-body { position: relative; flex: 1 1 auto; min-height: 0; padding: 2px 12px 12px; }
+.floating .frame-body { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.frame-main .frame-body { padding-top: 12px; background: var(--bg); border-top: 1px solid var(--line); border-radius: 0 0 6px 6px; }
+.frame-body:focus { outline: none; }
+.frame-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Stacked, the page scrolls, and the room's name stays above its dialogue. */
+.stacked .frame-main .frame-head { position: sticky; top: 52px; z-index: 4; background: var(--panel); border-radius: 6px 6px 0 0; }
+.stacked .frame-main { scroll-margin-top: 60px; }
 
-.side, .side-top { display: flex; flex-direction: column; gap: 16px; }
-/* Beside a long room, the panel stays in view and scrolls on its own, with its two buttons always on top. */
-@media (min-width: 901px) {
-  .side {
-    position: sticky;
-    top: 52px;
-    max-height: calc(100vh - 53px);
-    overflow-y: auto;
-    scroll-padding-top: 130px;
-    /* Room for the panels' edges and focus outlines, which the scroll area would cut off. */
-    margin: -20px -6px;
-    padding: 0 6px 20px;
-  }
-  .side-top { position: sticky; top: 0; z-index: 1; background: var(--bg); padding: 20px 0 4px; }
-}
+.grip { position: absolute; z-index: 1; touch-action: none; }
+.grip.n, .grip.s { left: 10px; right: 10px; height: 7px; cursor: ns-resize; }
+.grip.e, .grip.w { top: 10px; bottom: 10px; width: 7px; cursor: ew-resize; }
+.grip.n { top: -4px; }
+.grip.s { bottom: -4px; }
+.grip.e { right: -4px; }
+.grip.w { left: -4px; }
+.grip.ne, .grip.nw, .grip.se, .grip.sw { width: 14px; height: 14px; }
+.grip.ne { top: -4px; right: -4px; cursor: nesw-resize; }
+.grip.sw { bottom: -4px; left: -4px; cursor: nesw-resize; }
+.grip.nw { top: -4px; left: -4px; cursor: nwse-resize; }
+.grip.se { bottom: -4px; right: -4px; cursor: nwse-resize; }
+
+@media (max-width: 720px) { .top .sub, .top .live.on { display: none; } .top button { padding: 6px 8px; } .live { margin-right: 0; } .top h1 { flex: 0 1 auto; min-width: 0; margin-right: auto; overflow: hidden; text-overflow: ellipsis; font-size: 16px; } }
 
 .panel {
   background: var(--panel);
@@ -114,7 +170,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
   border-radius: var(--radius);
   padding: 14px;
 }
-.panel.note p { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
 
 form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); margin-bottom: 10px; }
 form label.check { flex-direction: row; align-items: flex-start; gap: 8px; color: var(--ink); }
@@ -143,7 +198,6 @@ h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border
 .agents ol { list-style: none; margin: 0; padding: 0; }
 .new-room { max-width: 640px; }
 .new-room label { margin-bottom: 10px; }
-.wide { width: 100%; padding: 8px 12px; }
 .choice { border: 0; padding: 0; margin: 0 0 8px; }
 .join { margin-top: 8px; }
 
@@ -166,6 +220,7 @@ button.danger { color: var(--bad); }
 .error { color: var(--bad); font-size: 13px; margin: 8px 0 0; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
+.room-list + .extras { margin: 12px 0 0; }
 .room-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .room-item {
   width: 100%;
@@ -203,40 +258,16 @@ button.danger { color: var(--bad); }
 .status-finished { color: var(--muted); }
 .status-failed, .status-stopped { color: var(--bad); }
 
-.board { min-width: 0; max-width: 880px; }
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
 
-.controls {
-  position: sticky;
-  top: 50px;
-  z-index: 4;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 12px 14px;
-  margin-bottom: 16px;
-}
-/* In the side panel, which scrolls as one. */
-.room-side { display: flex; flex-direction: column; gap: 16px; }
-.side .controls { position: static; margin: 0; }
-.side .controls > .buttons { margin-bottom: 10px; }
-.side .controls .more, .side .controls .limit { margin-left: 0; }
-.side .controls .hint { overflow-wrap: anywhere; }
-.side .controls .extras { margin: 0; }
-.side .participants { margin: 0; }
-/* The room's name stays above the dialogue. */
-.room .room-head {
-  position: sticky;
-  top: 50px;
-  z-index: 4;
-  margin: -20px 0 4px;
-  padding: 20px 0 10px;
-  background: var(--bg);
-  overflow-wrap: anywhere;
-}
 .room-number { color: var(--muted); font-weight: 400; margin-right: 4px; }
 .rename { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .rename input { flex: 1 1 240px; min-width: 0; }
+.controls > .buttons { margin-bottom: 10px; }
+.controls .hint { overflow-wrap: anywhere; }
+.controls .extras { margin: 0; }
+.log-note { margin-bottom: 12px; }
+.log-note p { margin: 0 0 6px; }
 .controls .result { margin: 0 0 6px; }
 .status-line { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
 .turns { font-weight: 600; }
@@ -244,18 +275,18 @@ button.danger { color: var(--bad); }
 .reason { margin: 6px 0 10px; font-size: 13px; color: var(--muted); }
 .buttons { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .more, .limit { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
-.more { margin-left: auto; }
 .more input, .limit input { width: 70px; }
+.more > *, .limit > * { white-space: nowrap; }
+.limit { flex-wrap: wrap; }
 
 .app-limit { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin: 10px 0; font-size: 13px; color: var(--muted); }
-.app-limit .limit { margin-left: auto; }
 .app-limit .spent { color: var(--warn); font-weight: 600; }
 .app-limit .error { flex-basis: 100%; margin: 0; }
 .changes { margin: 10px 0; font-size: 13px; }
 .changes p { margin: 4px 0 0; }
 .changes .unseen { color: var(--warn); }
 
-.connections > h2 { font-size: 16px; margin-bottom: 4px; scroll-margin-top: 84px; }
+.connections > .hint { margin-top: 0; }
 .app { margin-top: 14px; }
 .app h3 { font-size: 15px; }
 .app h3:focus-visible, .app h4:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
@@ -278,7 +309,6 @@ button.link { border: 0; background: none; padding: 0; color: var(--accent); tex
 .result { margin: 12px 0 0; font-size: 13px; color: var(--ok); }
 code { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; }
 
-.participants { margin-bottom: 16px; }
 .participants ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .person { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 13px; border-left: 3px solid var(--slot, var(--muted)); padding-left: 8px; }
 .person .who { font-weight: 700; color: var(--slot, var(--ink)); }

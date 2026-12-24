@@ -171,9 +171,17 @@ The view controls what a participant is handed when it reads; it isn't a lock. A
 - Every read is logged with the entries it returned, so the log shows who saw what, and when.
 - For agents geotalk runs, the read is logged when their turn completes. The exact text they were sent is logged when the turn starts.
 
+**Panels.** Rooms, Participants, Room options and the dialogue are panels, modelled on those in geometrica-game-01:
+- drag one by its title bar, or resize it from any edge or corner; it snaps to the window and to other panels;
+- **▾** or a double-click on the title bar folds it, and **×** hides it (the dialogue can't be hidden);
+- the **Panels** menu in the top bar brings hidden panels back, locks the layout, or resets it.
+
+The layout is remembered in this browser. In a window up to 900 pixels wide, the panels stack in one column and don't move.
+
 **Keyboard and screen reader.** The page works without a mouse:
-- a skip link, then the room list;
-- opening a room moves focus to its heading;
+- a skip link, then the top bar and the panels;
+- opening a room moves focus to its dialogue, where the arrow and Page keys scroll;
+- on a panel's **⋮⋮** button, arrow keys move the panel and Shift with arrow keys resizes it;
 - Ctrl+Enter sends a post;
 - buttons that can't be used right now stay focusable, so focus isn't lost.
 

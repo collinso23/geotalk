@@ -10,14 +10,17 @@ interface Props {
   onUpdate: (room: RoomSnapshot) => void;
 }
 
-/** The open room's dialogue. Its options and participants are in RoomSide. */
+/** What scrolls the dialogue: its panel, or the whole page when the panels are stacked. */
+function scrollerOf(root: HTMLElement | null): HTMLElement {
+  const body = root?.closest<HTMLElement>('.frame-body');
+  return body && getComputedStyle(body).overflowY !== 'visible' ? body : (document.scrollingElement as HTMLElement);
+}
+
+/** The open room's dialogue. Its participants and options have panels of their own. */
 export function RoomView({ room, announce, onUpdate }: Props) {
-  const heading = useRef<HTMLHeadingElement>(null);
+  const root = useRef<HTMLDivElement>(null);
   const hasAgents = room.participants.some((p) => p.agent);
   const hasApps = room.participants.some((p) => p.via === 'app');
-
-  // Opening a room moves focus to its heading, so keyboard and screen reader users land in it.
-  useEffect(() => heading.current?.focus({ preventScroll: true }), [room.id]);
 
   // New entries (not your own) and status changes are read out as they arrive.
   const seen = useRef({ id: room.id, count: room.entries.length, status: room.status, postsLeft: room.appPostsLeft });
@@ -35,26 +38,40 @@ export function RoomView({ room, announce, onUpdate }: Props) {
     seen.current = { id: room.id, count: room.entries.length, status: room.status, postsLeft: room.appPostsLeft };
   }, [room, hasAgents, hasApps, announce]);
 
-  // Keep the newest message in view while you're at the bottom.
+  // A room opens at its newest message, which stays in view while you're at the bottom.
   const stick = useRef(true);
+  const shown = useRef(room.id);
   useEffect(() => {
+    const body = root.current?.closest<HTMLElement>('.frame-body');
+    if (!body) return;
     const onScroll = () => {
-      const d = document.scrollingElement as HTMLElement;
-      stick.current = d.scrollHeight - d.scrollTop - window.innerHeight < 160;
+      if (body.clientHeight === 0) return; // folded
+      const d = scrollerOf(body);
+      stick.current = d.scrollHeight - d.scrollTop - d.clientHeight < 160;
     };
+    // Resizing the panel or the window keeps the newest message in view too.
+    const resized = new ResizeObserver(() => {
+      const d = scrollerOf(body);
+      if (stick.current) d.scrollTop = d.scrollHeight;
+    });
+    resized.observe(body);
+    body.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('scroll', onScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onScroll);
+    return () => {
+      resized.disconnect();
+      body.removeEventListener('scroll', onScroll);
+      window.removeEventListener('scroll', onScroll);
+    };
   }, []);
   useLayoutEffect(() => {
-    if (stick.current) window.scrollTo(0, (document.scrollingElement as HTMLElement).scrollHeight);
+    const d = scrollerOf(root.current);
+    if (shown.current !== room.id) stick.current = true;
+    shown.current = room.id;
+    if (stick.current) d.scrollTop = d.scrollHeight;
   }, [room.id, room.entries.length, room.active?.turn]);
 
   return (
-    <article className="room" aria-labelledby="room-h">
-      <h2 className="room-head" id="room-h" tabIndex={-1} ref={heading}>
-        <span className="room-number">Room {room.number}</span> {room.title}
-      </h2>
-
+    <div className="room" ref={root}>
       <h3 className="sr-only">Messages</h3>
       {room.entries.length === 0 && <p className="empty">No messages yet.</p>}
       <ol className="messages">
@@ -81,6 +98,6 @@ export function RoomView({ room, announce, onUpdate }: Props) {
       )}
 
       <PostBox room={room} onUpdate={onUpdate} />
-    </article>
+    </div>
   );
 }

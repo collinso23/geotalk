@@ -17,8 +17,7 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
   const kind = (p: ParticipantView) =>
     p.via === 'app' ? `${apps.find((a) => a.app === p.who)?.label ?? p.who} · ${sessionState(apps, p)}` : `${p.who} · ${VIA_TEXT[p.via]}`;
   return (
-    <section className="panel participants" aria-labelledby="people-h">
-      <h3 id="people-h">Participants ({room.participants.filter((p) => !p.removed).length})</h3>
+    <div className="participants">
       <ul>
         {room.participants.map((p) => (
           <li key={p.id} className={`person person-${colorOf(room, p.id)}${p.removed ? ' removed' : ''}`}>
@@ -46,7 +45,7 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
           <JoinForm room={room} boot={boot} apps={apps} announce={announce} onUpdate={onUpdate} />
         </details>
       )}
-    </section>
+    </div>
   );
 }
 

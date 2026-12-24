@@ -1,15 +1,17 @@
-// The board page: on the left the open room's participants and options, then
-// the room list; beside it the open room's dialogue (or the new-room form). State comes from /api/state and stays current through
-// the server's live updates (/api/events).
+// The board page: panels you can move and resize, for the rooms, the open room's
+// participants and options, and its dialogue (or the new-room form). State comes
+// from /api/state and stays current through the server's live updates (/api/events).
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText } from './api.ts';
 import { ArchiveView } from './components/ArchiveView.tsx';
 import { ConnectionsView } from './components/ConnectionsView.tsx';
 import { NewRoomForm } from './components/NewRoomForm.tsx';
+import { Participants } from './components/Participants.tsx';
 import { RoomList } from './components/RoomList.tsx';
-import { RoomSide } from './components/RoomSide.tsx';
+import { RoomOptions } from './components/RoomOptions.tsx';
 import { RoomView } from './components/RoomView.tsx';
+import { Panel, PanelArea, PanelsMenu } from './panels/Panels.tsx';
 import type { AppState, Boot, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
 
 type Live = 'connecting' | 'live' | 'reconnecting';
@@ -109,6 +111,18 @@ export function App() {
   }
 
   const view = selected ? views[selected] : undefined;
+  /** The open room, unless it's a read-only log, which has no options. */
+  const room = view && !view.readOnly ? view : undefined;
+  const noRoom = view ? 'A read-only log has none.' : 'Nothing here until you open a room.';
+
+  // Opening a room or a form moves focus to it, so keyboard and screen reader users land in it.
+  const mainBody = useRef<HTMLDivElement>(null);
+  const showing = panel ?? view?.id;
+  useEffect(() => {
+    if (!showing) return;
+    mainBody.current?.focus({ preventScroll: true });
+    if (panel) mainBody.current?.parentElement?.scrollIntoView({ block: 'start' });
+  }, [showing, panel]);
 
   return (
     <>
@@ -121,35 +135,50 @@ export function App() {
         <span className={`live ${live === 'live' ? 'on' : 'off'}`} title="Connection to the local server">
           {live === 'live' ? 'live' : live === 'connecting' ? 'connecting…' : 'reconnecting…'}
         </span>
+        <button type="button" className="primary" aria-pressed={panel === 'new'} onClick={() => show('new')}>
+          New room
+        </button>
+        <button type="button" aria-pressed={panel === 'connections'} onClick={() => show('connections')}>
+          Connections
+        </button>
+        <PanelsMenu />
       </header>
 
-      <div className="layout">
-        <aside className="side">
-          <div className="side-top">
-            <button
-              type="button"
-              className="primary wide"
-              aria-pressed={panel === 'new'}
-              onClick={() => show('new')}
-            >
-              New room
-            </button>
-            <button type="button" className="wide" aria-pressed={panel === 'connections'} onClick={() => show('connections')}>
-              Connections
-            </button>
-          </div>
-          {view && !view.readOnly && boot && (
-            <RoomSide key={view.id} room={view} boot={boot} apps={apps ?? []} announce={announce} onUpdate={(room) => putRoom(room)} />
-          )}
+      <PanelArea>
+        <Panel id="rooms" title="Rooms">
           <RoomList summaries={Object.values(summaries)} selected={selected} onSelect={select} />
-          <section className="panel note" aria-labelledby="note-h">
-            <h2 id="note-h">What this board can't see</h2>
-            <p>Each agent CLI adds its own system prompt, tool definitions and your user-level settings and memory before your text. Those aren't shown or logged.</p>
-            <p>Talk-only: tools are turned off as far as each CLI allows. The exact flags are in every log, and each reply shows the exact input it was sent.</p>
-          </section>
-        </aside>
+        </Panel>
 
-        <main id="main" tabIndex={-1} className="board">
+        <Panel id="people" title={room ? `Participants (${room.participants.filter((p) => !p.removed).length})` : 'Participants'} contentKey={room?.id}>
+          {room && boot ? (
+            <Participants room={room} boot={boot} apps={apps ?? []} announce={announce} onUpdate={putRoom} />
+          ) : (
+            <p className="hint">{noRoom}</p>
+          )}
+        </Panel>
+
+        <Panel id="options" title="Room options" contentKey={room?.id}>
+          {room && boot ? <RoomOptions room={room} boot={boot} apps={apps ?? []} announce={announce} onUpdate={putRoom} /> : <p className="hint">{noRoom}</p>}
+        </Panel>
+
+        <Panel
+          id="main"
+          title={
+            panel === 'connections' ? (
+              'Connections'
+            ) : panel === 'new' ? (
+              'New room'
+            ) : view ? (
+              <>
+                <span className="room-number">Room {view.number}</span> {view.title}
+              </>
+            ) : (
+              'Dialogue'
+            )
+          }
+          contentKey={panel ?? (view?.readOnly ? view.id : 'room')}
+          bodyRef={mainBody}
+        >
           {error && (
             <p className="error" role="alert">
               {error}
@@ -171,13 +200,13 @@ export function App() {
             view.readOnly ? (
               <ArchiveView log={view} runsDir={boot.runsDir} />
             ) : (
-              <RoomView room={view} announce={announce} onUpdate={(room) => putRoom(room)} />
+              <RoomView room={view} announce={announce} onUpdate={putRoom} />
             )
           ) : (
             <div className="empty">{selected ? 'Loading…' : 'Create a room, or pick one from the list.'}</div>
           )}
-        </main>
-      </div>
+        </Panel>
+      </PanelArea>
 
       <div className="sr-only" aria-live="polite">
         {announcement}

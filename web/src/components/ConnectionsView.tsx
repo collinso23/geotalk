@@ -15,7 +15,6 @@ interface Props {
 
 /** Which apps can use the board tools, what they're doing, and the buttons that set them up. */
 export function ConnectionsView({ apps, live, onApps, onOpenRoom, announce }: Props) {
-  const heading = useRef<HTMLHeadingElement>(null);
   const [setups, setSetups] = useState<Setup[] | null>(null);
   const [error, setError] = useState('');
 
@@ -31,18 +30,11 @@ export function ConnectionsView({ apps, live, onApps, onOpenRoom, announce }: Pr
   }, [onApps]);
 
   useEffect(() => {
-    heading.current?.focus({ preventScroll: true });
-    heading.current?.scrollIntoView({ block: 'start' });
-  }, []);
-  useEffect(() => {
     if (live) load();
   }, [live, load]);
 
   return (
-    <article className="connections" aria-labelledby="connections-h">
-      <h2 id="connections-h" tabIndex={-1} ref={heading}>
-        Connections
-      </h2>
+    <div className="connections">
       <p className="hint">
         Connect an app once, and its sessions can read and post in your rooms. A session starts using geotalk when you bring it up there, for example “check geotalk”.
       </p>
@@ -66,7 +58,7 @@ export function ConnectionsView({ apps, live, onApps, onOpenRoom, announce }: Pr
       ) : (
         !error && <p className="empty">Checking your apps…</p>
       )}
-    </article>
+    </div>
   );
 }
 

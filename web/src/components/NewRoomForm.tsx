@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
 import { letter } from '../format.ts';
 import type { Boot, RoomSnapshot } from '../types.ts';
@@ -28,9 +28,6 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
   const [opening, setOpening] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const heading = useRef<HTMLHeadingElement>(null);
-
-  useEffect(() => heading.current?.focus(), []);
 
   const update = (key: number, change: Partial<Row>) => setRows((rs) => rs.map((r) => (r.key === key ? { ...r, ...change } : r)));
   const moveUp = (i: number) => setRows((rs) => (i <= 0 ? rs : [...rs.slice(0, i - 1), rs[i], rs[i - 1], ...rs.slice(i + 1)]));
@@ -56,10 +53,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
   }
 
   return (
-    <form className="panel new-room" onSubmit={submit} autoComplete="off" aria-labelledby="new-room-h">
-      <h2 id="new-room-h" tabIndex={-1} ref={heading}>
-        New room
-      </h2>
+    <form className="new-room" onSubmit={submit} autoComplete="off" aria-labelledby="main-h">
       <label>
         Title (optional)
         <input value={title} maxLength={100} onChange={(e) => setTitle(e.target.value)} placeholder="Defaults to the first line of the opening message" />
