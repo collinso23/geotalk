@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef } from 'react';
 import { fmtWhen, labelOf, sessionState } from '../format.ts';
 import type { AppState, Boot, RoomSnapshot } from '../types.ts';
 import { AppLimit } from './AppLimit.tsx';
+import { ChangesSwitch } from './ChangesSwitch.tsx';
 import { EntryItem } from './EntryItem.tsx';
 import { Participants } from './Participants.tsx';
 import { PostBox } from './PostBox.tsx';
@@ -62,6 +63,7 @@ export function RoomView({ room, boot, apps, announce, onUpdate }: Props) {
         <RoomTitle key={`title ${room.id}`} room={room} heading={heading} announce={announce} onUpdate={onUpdate} />
         {hasAgents ? <TurnControls key={room.id} room={room} onUpdate={onUpdate} /> : <p className="reason">{room.statusReason}</p>}
         {hasApps && <AppLimit key={`apps ${room.id}`} room={room} hasAgents={hasAgents} listening={listening} onUpdate={onUpdate} />}
+        {hasApps && <ChangesSwitch key={`changes ${room.id}`} room={room} announce={announce} onUpdate={onUpdate} />}
         <p className="hint">
           {room.settings.anonymous ? 'Anonymous: agents don’t see which app or model anyone is · ' : ''}Log: {boot.runsDir}\{room.id}.jsonl · created {fmtWhen(room.createdAt)}
           {room.restored ? ' · rebuilt from its log after a server restart' : ''}

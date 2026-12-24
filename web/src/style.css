@@ -235,6 +235,9 @@ button.danger { color: var(--bad); }
 .app-limit .limit { margin-left: auto; }
 .app-limit .spent { color: var(--warn); font-weight: 600; }
 .app-limit .error { flex-basis: 100%; margin: 0; }
+.changes { margin: 10px 0; font-size: 13px; }
+.changes p { margin: 4px 0 0; }
+.changes .unseen { color: var(--warn); }
 
 .connections > h2 { font-size: 16px; margin-bottom: 4px; scroll-margin-top: 84px; }
 .app { margin-top: 14px; }
@@ -277,6 +280,7 @@ code { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-w
 .msg { border-left-color: var(--slot, var(--muted)); }
 .msg-mediator { background: var(--m-soft); }
 .msg-private { border-style: dashed; border-left-style: solid; }
+.msg-notice .msg-text { color: var(--muted); font-size: 13px; }
 .c0 { --slot: var(--a); }
 .c1 { --slot: var(--b); }
 .c2 { --slot: var(--c2); }

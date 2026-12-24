@@ -110,11 +110,12 @@ test('a failed room keeps its error when rebuilt', async () => {
   assert.equal(restoreFrom(events).b.lastError, '', 'an error cleared by resuming stays cleared after a rebuild');
 });
 
-/** Comparable state: what the page shows, minus timestamps the log records a moment apart. */
+/** Comparable state: what the page shows, minus timestamps the log records a moment apart and the revision, which is new each time. */
 function state(b: BoardRoom) {
   const s = JSON.parse(JSON.stringify(b.snapshot()));
   delete s.restored;
   delete s.createdAt;
+  delete s.revision;
   for (const p of s.participants) delete p.lastReadAt;
   return s;
 }

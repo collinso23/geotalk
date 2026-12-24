@@ -7,12 +7,12 @@
 // Codex names the session only with each tool call. A session's link is its own
 // id, or its connection's id when the app doesn't give one.
 //
-// Openings, closings, tool calls and switch changes go to their own append-only
-// log, and the switches are rebuilt from it at startup. Hellos aren't logged.
+// Openings, closings, tool calls (also refused ones) and switch changes go to
+// their own append-only log, and the switches are rebuilt from it at startup. Hellos aren't logged.
 
 import { openLog } from './log.ts';
 import { RoomError, type EventLog, type LoggedEvent } from './room.ts';
-import { APPS, APP_LABEL, isApp, isSessionId, type AppKind } from './tools.ts';
+import { APPS, APP_LABEL, isApp, isSessionId, type Activity, type AppKind } from './tools.ts';
 
 /** A connection that hasn't said hello for this long is gone. */
 export const EXPIRE_MS = 60_000;
@@ -65,6 +65,8 @@ export class Connections {
   private readonly open = new Map<string, Connection & { seenAt: number }>();
   /** Each session's last tool call, kept across restarts: it shows which sessions have used geotalk. */
   private readonly lastCalls = new Map<string, { tool: string; at: string }>();
+  /** When each session last did something here, in ms: a tool call, or the end of a wait. */
+  private readonly lastUsed = new Map<string, number>();
   private readonly on: Record<AppKind, boolean> = { claude: true, codex: true };
   private readonly lastActiveAt: Partial<Record<AppKind, string>> = {};
   private readonly log: EventLog;
@@ -83,7 +85,10 @@ export class Connections {
       else if (e.type === 'tool.called' && e.at) {
         this.lastActiveAt[e.app] = e.at;
         const link = e.session ?? e.connection;
-        if (typeof link === 'string') this.lastCalls.set(link, { tool: String(e.tool), at: e.at });
+        if (typeof link === 'string') {
+          this.lastCalls.set(link, { tool: String(e.tool), at: e.at });
+          this.lastUsed.set(link, Date.parse(e.at));
+        }
       }
     }
   }
@@ -155,10 +160,16 @@ export class Connections {
     const at = this.stamp();
     this.lastActiveAt[c.app] = at;
     this.lastCalls.set(session.link, { tool, at });
+    this.lastUsed.set(session.link, this.now());
     session.lastTool = tool;
     session.lastToolAt = at;
     this.log.write('tool.called', { app: c.app, tool, ...(room ? { room } : {}), connection: c.connection, ...(c.session ? { session: c.session } : {}) });
     this.changed();
+  }
+
+  /** Notes that a call was refused, and why. Its `called` line comes first. The text of a post is never logged here. */
+  refused(c: Caller, tool: string, reason: string, room?: string): void {
+    this.log.write('tool.refused', { app: c.app, tool, ...(room ? { room } : {}), reason, connection: c.connection, ...(c.session ? { session: c.session } : {}) });
   }
 
   /** Requests of waits in progress, and the pause between two of them. */
@@ -178,6 +189,7 @@ export class Connections {
     const set = (on: boolean) => {
       if (session.listening === on) return;
       session.listening = on;
+      if (!on) this.lastUsed.set(session.link, this.now()); // it now has something to answer
       this.changed();
     };
     set(true);
@@ -192,6 +204,13 @@ export class Connections {
   /** The app of an open session that has used geotalk, by its link. */
   appOf(link: string): AppKind | undefined {
     return [...this.open.values()].find((c) => c.sessions.some((s) => s.link === link && s.lastTool))?.app;
+  }
+
+  /** Whether a session is waiting for messages now, and how long ago it last used geotalk (absent if never). */
+  activity(app: AppKind, link: string | undefined): Activity {
+    const listening = [...this.open.values()].some((c) => c.app === app && c.sessions.some((s) => s.link === link && s.listening));
+    const last = link === undefined ? undefined : this.lastUsed.get(link);
+    return { listening, ...(last === undefined ? {} : { idleMs: Math.max(0, this.now() - last) }) };
   }
 
   /** Whether some open connection serves this session. */

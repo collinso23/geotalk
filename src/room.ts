@@ -94,6 +94,12 @@ export interface Entry {
   at: string;
   /** Who should answer (participant ids). Everyone still sees the entry; absent means it's for everyone. */
   to?: string[];
+  /**
+   * Written by geotalk when you switched a room setting that sessions must know
+   * about. It counts as yours, but isn't a post: it names no room, uses up or
+   * frees no app posts, and agents geotalk runs don't get it.
+   */
+  notice?: true;
   /** Which connection posted it, for apps connected through the board tools. */
   connection?: string;
   /** Replies from agents geotalk runs: */
@@ -118,6 +124,7 @@ export interface ConversationEntry {
   text: string;
   /** Who should answer, if it names anyone (participant ids). */
   to?: string[];
+  notice?: true;
 }
 
 /** An entry as a read returns it: the conversation only, or the whole record plus the author's label. */
@@ -339,8 +346,9 @@ export class Room {
     return entry;
   }
 
-  /** Room entries, the reader's own private entries, and everything for you. */
+  /** Room entries, the reader's own private entries, and everything for you. Notices are about app sessions only. */
   canSee(reader: string, entry: Entry): boolean {
+    if (entry.notice && this.participant(reader)?.agent) return false;
     return entry.visibility === 'room' || entry.author === reader || reader === YOU;
   }
 
@@ -359,10 +367,19 @@ export class Room {
     return this.firstNeeded(reader) !== undefined;
   }
 
+  /** Whether a notice is waiting for `reader` (see Entry.notice). */
+  hasNotice(reader: string): boolean {
+    return this.unread(reader).some((e) => e.notice);
+  }
+
+  /** The entries since your last post. A notice isn't one. */
+  sinceYou(): Entry[] {
+    return this.entries.slice(this.entries.findLastIndex((e) => e.author === YOU && !e.notice) + 1);
+  }
+
   /** Whether an entry since your last post names you as the one to answer. */
   needsYou(): boolean {
-    const last = this.entries.findLastIndex((e) => e.author === YOU);
-    return this.entries.slice(last + 1).some((e) => e.to?.includes(YOU));
+    return this.sinceYou().some((e) => e.to?.includes(YOU));
   }
 
   /**
@@ -422,7 +439,7 @@ export class Room {
       const { connection: _connection, ...rest } = entry; // ids of sessions are for you only
       return { ...rest, label };
     }
-    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to ? { to: entry.to } : {}) };
+    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to ? { to: entry.to } : {}), ...(entry.notice ? { notice: true } : {}) };
   }
 
   /** Applies one room line from a log. Returns false for lines that aren't room lines (or are malformed). */
@@ -469,6 +486,6 @@ export class Room {
   }
 
   private noteTitle(entry: Entry): void {
-    if (!this.title && entry.author === YOU) this.title = titleFrom(entry.text);
+    if (!this.title && entry.author === YOU && !entry.notice) this.title = titleFrom(entry.text);
   }
 }

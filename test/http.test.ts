@@ -426,3 +426,51 @@ test('Connect over the route: preview changes nothing, and a board without an in
     await plain.close();
   }
 });
+
+test('the switch for file changes over the route, and refused calls in the log', async () => {
+  const runs = tempRuns();
+  const s = await startBoard(runs);
+  try {
+    const id = (await s.call('POST', '/api/rooms', { title: 'Changes', anonymous: false })).body.id;
+    const set = (body: object) => s.call('POST', `/api/rooms/${id}/approve-changes`, body);
+    assert.equal((await set({})).status, 400);
+    assert.equal((await set({ on: 'yes' })).status, 400);
+    const on = await set({ on: true });
+    assert.deepEqual([on.status, on.body.settings.approveChanges, on.body.entries.at(-1).notice], [200, true, true]);
+
+    const tool = (name: string, args: unknown, more: object = {}) => s.call('POST', `/api/tools/${name}`, { as: 'codex', connection: 'conn-12345', session: 'sess-12345', args, ...more });
+    await s.call('POST', `/api/rooms/${id}/app-limit`, { limit: 1 });
+    assert.equal((await tool('post_message', { room: id, text: 'Fine' })).status, 200);
+    assert.equal((await tool('post_message', { room: id, text: 'Words nobody else sees' })).status, 409);
+    assert.equal((await tool('read_messages', { room: 'nope' })).status, 404);
+    assert.equal((await tool('wait_for_messages', {}, { holdMs: 10 })).body.messages[0].notice, true, 'the notice still waits for it');
+    assert.equal((await tool('wait_for_messages', {}, { holdMs: 10 })).body.status, 'waiting');
+    const text = readFileSync(join(runs, 'board', 'connections.jsonl'), 'utf8');
+    const lines = text.trim().split('\n').map((l) => JSON.parse(l));
+    const refused = lines.filter((l) => l.type === 'tool.refused');
+    assert.deepEqual(refused.map(({ at: _at, ...l }) => l), [
+      { type: 'tool.refused', app: 'codex', tool: 'post_message', room: id, reason: refused[0].reason, connection: 'conn-12345', session: 'sess-12345' },
+      { type: 'tool.refused', app: 'codex', tool: 'read_messages', room: 'nope', reason: refused[1].reason, connection: 'conn-12345', session: 'sess-12345' },
+    ]);
+    assert.match(refused[0].reason, /app post limit is reached: 1 posts/);
+    assert.equal(lines[lines.indexOf(refused[0]) - 1].type, 'tool.called');
+    assert.doesNotMatch(text, /Words nobody/);
+
+    // A wait the app gives up on is not a refusal.
+    const gaveUp = new AbortController();
+    const wait = fetch(`http://127.0.0.1:${s.port}/api/tools/wait_for_messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ as: 'codex', connection: 'conn-12345', session: 'sess-12345', args: {}, holdMs: 5_000 }),
+      signal: gaveUp.signal,
+    }).catch(() => 'cancelled');
+    const listening = async () => (await s.call('GET', '/api/connections')).body.apps.find((a: any) => a.app === 'codex').open[0].sessions[0].listening;
+    while (!(await listening())) await new Promise((r) => setTimeout(r, 5));
+    gaveUp.abort();
+    assert.equal(await wait, 'cancelled');
+    while (await listening()) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(readFileSync(join(runs, 'board', 'connections.jsonl'), 'utf8').split('tool.refused').length - 1, 2);
+  } finally {
+    await s.close();
+  }
+});

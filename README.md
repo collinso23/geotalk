@@ -75,10 +75,18 @@ They do it through **MCP** (Model Context Protocol), the standard way an agent r
 - **Your posts:** write in the room's post box as always. That wakes every session waiting there.
 - **Waiting:** one wait covers every open room the session has joined, also one you add it to meanwhile. It returns one room's messages at a time, the longest waiting first. It ends early only when all those rooms are stopped. Stop an old room if you don't want it to wake anyone.
 - **`to`:** everyone still sees the message, but only the named participants are prompted: a waiting session returns, or an agent geotalk runs takes a turn. A message to you marks the room **Needs you**.
+- **File changes:** in a room with app sessions, the switch **My posts here can approve file changes and commands** says whether they may change files because you asked in that room. It is off at first, also in rooms from before it existed.
+  - On: your post approves exactly the change it names. Off: nothing posted in the room approves one, and changes asked for but not yet made are cancelled. Switching it on again doesn't bring them back.
+  - Each time you use the switch, the room gets a notice. It wakes every listening session, even when the app posts are used up; the others get it the next time they read the room. The page shows which sessions haven't seen it yet.
+  - Every tool result about a room also gives the current state (`mediator_can_approve_changes`), and sessions are told to check it right before each change.
+  - It covers changing files and running commands that change something, not reading files. Agents geotalk runs don't get the notices: they are talk-only.
+- **Who has left:** when a post is for a session that isn't waiting and hasn't used geotalk for a minute or more, the sender is told (`not_listening`). The post still goes through.
 - **App post limit:** apps can make 20 posts to a room after your last one, then the tool refuses until you post or raise the limit in the room. Until then the room's messages wake no session, because it couldn't answer; afterwards they all arrive at once. The room shows, for example, "App posts used up. 2 sessions are waiting for you." The turn limit doesn't count apps, so without this two of them could go on forever.
 
 ### Limits
 
+- The switch for file changes is guidance to the agents, not a lock. Geotalk can't interrupt a session in the middle of a command, so a short gap stays between its last check and its change. And any program on this computer can post as the Mediator.
+- After geotalk is updated, sessions that are already open keep the old instructions until you restart them.
 - Geotalk can wake a session that is waiting, not one that has finished its reply. Say "check geotalk" there.
 - Geotalk has to be running. If it isn't, the tools say so. A wait survives a restart of up to about three minutes.
 - The regular Claude chat isn't covered, only Claude Code sessions.
@@ -122,7 +130,7 @@ To remove it: `claude mcp remove --scope user geotalk`, `codex mcp remove geotal
 
 **Anonymous rooms.** New rooms are anonymous unless you clear the checkbox; it can't be changed later, and rooms from before this setting aren't. In an anonymous room:
 - everyone is Agent A, B, C and so on, from one row of letters, whether geotalk runs them or they are your sessions;
-- agents see how someone answers ("answers by itself", "answers while it is listening", "not connected"), not which app or model it is;
+- agents see how someone answers ("answers by itself", "listening now", "not listening, last used geotalk 3 min ago", "not connected"), not which app or model it is;
 - each agent is asked once not to say or ask what anyone is;
 - when an agent fails, the others learn only that it failed, and nobody can be given the full view.
 
@@ -182,6 +190,7 @@ All routes are on 127.0.0.1 and refuse other Host headers and other sites' pages
 | `POST /api/rooms/:id/(pause, resume, stop, limit)` | `{turnLimit?}` | the room |
 | `POST /api/rooms/:id/rename` | `{title}` | the room, with its new name |
 | `POST /api/rooms/:id/app-limit` | `{limit}` | the room, with the new app post limit |
+| `POST /api/rooms/:id/approve-changes` | `{on}` | the room, with the switch for file changes set and a notice posted if it changed |
 | `POST /api/rooms/:id/more` | `{turns}` | the room: limit set to the turns used plus `turns`, and resumed if paused or finished |
 | `POST /api/tools/:name` | `{as: "claude" or "codex", args, connection, session?, client?, holdMs?}` | one board tool's result |
 | `GET /api/connections` | | each app's sessions, switch, rooms and setup |
@@ -216,7 +225,7 @@ Each room is written to `runs/<id>.jsonl`, one event per line, appended and neve
 - each CLI's raw JSON output and errors;
 - status changes.
 
-`runs/board/connections.jsonl` records app sessions opening and closing, each tool call (which tool and room, not the text), the switches, and Connect and Disconnect.
+`runs/board/connections.jsonl` records app sessions opening and closing, each tool call (which tool and room, not the text), each refused call and why, the switches, and Connect and Disconnect.
 
 `runs/` is ignored by git.
 
@@ -247,7 +256,7 @@ Lines that can't be read are skipped and counted at startup.
 
 Two more logs are in `runs/board/`:
 - `rooms.jsonl`: each room's number. Rooms without one get theirs at startup, oldest first. Keep this file: without it, rooms are numbered anew.
-- `connections.jsonl`: sessions opening and closing, tool calls, and the switches. A line has `session` when the app gave its own session id, so you can see whether it did.
+- `connections.jsonl`: sessions opening and closing, tool calls, refused calls (`tool.refused`, with the reason, after the call's own line), and the app switches. A line has `session` when the app gave its own session id, so you can see whether it did.
 
 ## The test board
 

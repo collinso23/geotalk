@@ -2,9 +2,9 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BoardRoom, type AgentSpec, type Hooks } from '../src/board.ts';
+import { BoardRoom, CHANGES_NOTICE, type AgentSpec, type Hooks } from '../src/board.ts';
 import { RoomError, YOU, type LoggedEvent } from '../src/room.ts';
-import { checkArgs, joined, READ_CHARS, runTool, SHUTDOWN, TOOLS, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
+import { checkArgs, INSTRUCTIONS, joined, QUIET_MS, READ_CHARS, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
 import { CODE, FakeAgent, msgs, until } from './helpers.ts';
 
 /** A small board: rooms, change notices and switches, like the server's. */
@@ -15,6 +15,8 @@ function board() {
   /** Sessions that are open now, and whether the first minute is over. */
   const online = new Set<string>();
   const settled = { yes: true };
+  /** What each session is doing. One not named here has just used geotalk. */
+  const doing: Record<string, Activity> = {};
   const agents: Record<string, FakeAgent> = {};
   const logs: Record<string, LoggedEvent[]> = {};
   const changed = () => {
@@ -34,6 +36,7 @@ function board() {
     },
     isConnected: (_app, link) => link !== undefined && online.has(link),
     isGone: (_app, link) => settled.yes && !(link !== undefined && online.has(link)),
+    activity: (_app, link) => doing[link ?? ''] ?? { listening: false, idleMs: 0 },
     onChange: (fn) => {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -55,7 +58,7 @@ function board() {
     else off.add(app);
     changed();
   };
-  return { rooms, room, call, agents, logs, hooks, listeners, switchApp, online, settled };
+  return { rooms, room, call, agents, logs, hooks, listeners, switchApp, online, settled, doing };
 }
 
 const texts = (r: any) => r.messages.map((m: any) => m.text);
@@ -446,7 +449,7 @@ test('everyone takes names from one row of letters, whoever joins first', async 
 });
 
 test('in an anonymous room, nothing geotalk writes names an app or a model', async () => {
-  const { room, call, rooms, hooks, agents, online } = board();
+  const { room, call, rooms, hooks, agents, online, doing } = board();
   const secret = { path: 'C:\\claude.exe', version: 'Claude Code 2', model: 'opus', talkOnlyArgs: ['--codex'] };
   const b = BoardRoom.create('r1', { settings: { turnLimit: 6, announceLabels: false, anonymous: true }, agents: [{ kind: 'echo', model: 'opus' }, { kind: 'echo' }] }, { ...hooks('r1'), describeAgent: () => secret });
   rooms.push(b);
@@ -467,10 +470,16 @@ test('in an anonymous room, nothing geotalk writes names an app or a model', asy
   await go('codex', 'read_messages', { room: 'r1', from: 1 });
   await go('codex', 'read_messages', { room: 'r1', as: 'Agent D' });
   await go('codex', 'post_message', { room: 'r1', text: 'x', to: ['Agent Q'] });
+  b.setApproveChanges(true);
+  assert.equal((await go('claude', 'wait_for_messages', {})).messages.at(-1).notice, true);
+  doing['claude-session'] = { listening: false, idleMs: 3 * QUIET_MS };
+  assert.equal((await go('codex', 'post_message', { room: 'r1', text: 'Anyone?' })).not_listening.length, 2);
+  await b.settled();
+  doing['claude-session'] = { listening: true, idleMs: 0 };
 
   const list = await go('codex', 'list_rooms');
   const kinds = () => Object.fromEntries(list.rooms[0].participants.map((p: any) => [p.id, p.kind]));
-  assert.deepEqual(kinds(), { you: 'the user, on the geotalk page', A: 'answers by itself', B: 'answers by itself', C: 'not connected', D: 'answers while it is listening' });
+  assert.deepEqual(kinds(), { you: 'the user, on the geotalk page', A: 'answers by itself', B: 'answers by itself', C: 'not connected', D: 'listening now' });
   online.delete('claude-session');
   assert.equal((await go('codex', 'list_rooms')).rooms[0].participants.at(-1).kind, 'not connected');
 
@@ -518,4 +527,108 @@ test('while app posts are used up a wait holds; your post or a higher limit brin
     else b.setAppPostLimit(3);
     assert.deepEqual(texts(await waiting), goOn === 'post' ? ['1', '2', 'Go on'] : ['1', '2']);
   }
+});
+// ---- file changes, and who isn't listening --------------------------------------------
+
+const quiet = { log: { write() {} }, onChange() {}, makeAgent: () => new FakeAgent('x') };
+
+test('the instructions fit what Claude Code passes on, with the rule on file changes early', () => {
+  assert.ok(INSTRUCTIONS.length < 4_096, String(INSTRUCTIONS.length));
+  const end = INSTRUCTIONS.indexOf('Your app\'s own rules and permission prompts still apply.');
+  assert.ok(end > 0 && end < 2_000, 'also with the shorter limit of older versions');
+});
+
+test('file changes are off until you switch them on; every result about the room says which', async () => {
+  const { room, call, logs, doing } = board();
+  const b = room('r1');
+  doing['claude-session'] = { listening: true };
+  const state = async () => [
+    (await call('claude', 'read_messages', { room: 'r1' })).mediator_can_approve_changes,
+    (await call('claude', 'post_message', { room: 'r1', text: 'Hi' })).mediator_can_approve_changes,
+    (await call('codex', 'list_rooms')).rooms[0].mediator_can_approve_changes,
+  ];
+  assert.deepEqual(await state(), [false, false, false]);
+  for (const bad of [undefined, 'true', 1, null]) assert.throws(() => b.setApproveChanges(bad), /true or false/);
+  b.setApproveChanges(false);
+  assert.equal(b.room.entries.some((e) => e.notice), false, 'no change, no notice');
+  b.setApproveChanges(true);
+  assert.deepEqual(await state(), [true, true, true]);
+  assert.equal(BoardRoom.restore('r1', logs.r1, quiet).settings.approveChanges, true, 'kept across a restart');
+  b.setApproveChanges(false);
+  const back = BoardRoom.restore('r1', logs.r1, quiet);
+  assert.equal(back.settings.approveChanges, false);
+  assert.deepEqual(back.room.entries.filter((e) => e.notice).map((e) => e.text), [CHANGES_NOTICE.on, CHANGES_NOTICE.off]);
+  const old = logs.r1.filter((e) => e.type !== 'settings.changed').map((e) => (e.type === 'room.created' ? { ...e, settings: { turnLimit: 4 } } : e));
+  assert.equal(BoardRoom.restore('r1', old, quiet).settings.approveChanges, false, 'rooms saved before the switch existed');
+  b.stop();
+  assert.throws(() => b.setApproveChanges(true), /stopped/);
+});
+
+test('a notice wakes a waiting session even with the app posts used up; one that was away gets it with its next read', async () => {
+  const { room, call } = board();
+  const b = room('r1', { appPostLimit: 1 });
+  b.setApproveChanges(true);
+  for (const app of ['claude', 'codex'] as const) await call(app, 'read_messages', { room: 'r1' });
+  await call('codex', 'post_message', { room: 'r1', text: 'Last one' });
+  assert.equal(b.appPostsLeft(), 0);
+  const waiting = call('claude', 'wait_for_messages', {}, { holdMs: 5_000 });
+  b.setApproveChanges(false);
+  const woken = await waiting;
+  assert.deepEqual([woken.status, woken.mediator_can_approve_changes, texts(woken)], ['messages', false, ['Last one', CHANGES_NOTICE.off]]);
+  assert.deepEqual([woken.messages[1].notice, woken.messages[1].sender, 'notice' in woken.messages[0]], [true, 'Mediator', false]);
+  assert.equal(b.appPostsLeft(), 0, 'a notice is not a post by you');
+  assert.deepEqual(texts(await call('codex', 'read_messages', { room: 'r1' })), [CHANGES_NOTICE.off]);
+});
+
+test('a snapshot from before a session read the notice is older than the one after', async () => {
+  const { room, call, logs } = board();
+  const b = room('r1');
+  await call('claude', 'read_messages', { room: 'r1' });
+  const waiting = call('claude', 'wait_for_messages', {}, { holdMs: 5_000 });
+  b.setApproveChanges(true);
+  const answer = b.snapshot();
+  await waiting;
+  const update = b.snapshot();
+  const seen = (s: typeof answer) => s.participants.find((p) => p.via === 'app')!.readUpTo;
+  assert.deepEqual([seen(answer), seen(update)], [0, 1]);
+  assert.ok(update.revision > answer.revision);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(BoardRoom.restore('r1', logs.r1, quiet).snapshot().revision > update.revision, 'also after a restart');
+});
+
+test('a notice starts no turn, names no room, and leaves "Needs you" alone', async () => {
+  const { rooms, hooks, agents, call } = board();
+  const b = BoardRoom.create('r1', { settings: { turnLimit: 4, announceLabels: true }, agents: [{ kind: 'echo' }] }, hooks('r1'));
+  rooms.push(b);
+  b.setApproveChanges(true);
+  await b.settled();
+  assert.deepEqual([b.status, b.turnsUsed, b.room.title], ['waiting', 0, '']);
+  b.post(YOU, 'Real question');
+  await b.settled();
+  assert.equal(b.room.title, 'Real question');
+  assert.ok(agents.A.inputs.length > 0);
+  for (const input of agents.A.inputs) assert.doesNotMatch(input, /File changes/);
+  await call('codex', 'post_message', { room: 'r1', text: 'May I?', to: ['Mediator'] });
+  b.setApproveChanges(false);
+  assert.equal(b.summary().needsYou, true);
+});
+
+test('a post says which of its readers have left, not who may be writing an answer', async () => {
+  const { room, call, doing, online } = board();
+  const b = room('r1');
+  for (const link of ['gone', 'away', 'busy', 'waiting']) await call('claude', 'read_messages', { room: 'r1' }, { link });
+  online.delete('gone');
+  doing.away = { listening: false, idleMs: 3 * QUIET_MS + 5_000 };
+  doing.busy = { listening: false, idleMs: QUIET_MS - 1 };
+  doing.waiting = { listening: true, idleMs: 50 * QUIET_MS };
+  const post = (more: object) => call('codex', 'post_message', { room: 'r1', text: 'x', ...more });
+  const gone = { name: 'Claude app', status: 'not connected' };
+  const away = { name: 'Claude app 2', status: 'not listening, last used geotalk 3 min ago' };
+  assert.deepEqual((await post({})).not_listening, [gone, away]);
+  assert.deepEqual((await post({ to: ['Claude app 2', 'Claude app 3'] })).not_listening, [away]);
+  assert.equal('not_listening' in (await post({ to: ['Claude app 4', 'Mediator'] })), false);
+  assert.equal('not_listening' in (await post({ private: true })), false);
+  const kinds = (await call('codex', 'list_rooms')).rooms[0].participants.map((p: any) => p.kind);
+  assert.deepEqual(kinds.slice(1), ['app session; not connected', `app session; ${away.status}`, 'app session; not listening, last used geotalk less than a minute ago', 'app session; listening now']);
+  assert.equal(b.room.entries.length, 4, 'every post went through');
 });

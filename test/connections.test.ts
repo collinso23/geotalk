@@ -104,3 +104,25 @@ test('the switch and the last activity survive a restart', () => {
   again.c.setAccess('codex', true);
   assert.equal(make(file).app('codex').on, true);
 });
+
+test('how long a session has been away counts from its last call or the end of its wait', () => {
+  const { c, clock, file } = make();
+  const S = 'session-1234';
+  const caller = { ...claude, session: S };
+  c.hello(claude, [S]);
+  assert.deepEqual(c.activity('claude', S), { listening: false }, 'it never used geotalk');
+  c.called(caller, 'wait_for_messages', 'r1');
+  const end = c.listening(caller);
+  clock.ms += 30 * 60_000;
+  assert.equal(c.activity('claude', S).listening, true);
+  assert.equal(c.activity('codex', S).listening, false, 'only for its own app');
+  end(false);
+  assert.deepEqual(c.activity('claude', S), { listening: false, idleMs: 0 }, 'it just got something to answer');
+  clock.ms += 90_000;
+  assert.equal(c.activity('claude', S).idleMs, 90_000);
+  assert.deepEqual(c.activity('claude', undefined), { listening: false });
+  // The log's own times are real ones, not the clock's.
+  const again = new Connections({ ...connectionsLog(file), now: () => Date.now() + 90_000 });
+  const idle = again.activity('claude', S).idleMs ?? 0;
+  assert.ok(idle >= 90_000 && idle < 120_000, `after a restart, from the logged call: ${idle}`);
+});

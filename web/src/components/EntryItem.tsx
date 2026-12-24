@@ -18,7 +18,7 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
   if (e.model) facts.push(e.model);
 
   return (
-    <li className={`msg msg-${colorOf(room, e.author)}${e.visibility === 'private' ? ' msg-private' : ''}`}>
+    <li className={`msg msg-${colorOf(room, e.author)}${e.visibility === 'private' ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
       <div className="msg-head">
         <span className="who">{label}</span>
         {author?.agent && (
@@ -32,6 +32,11 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
             <span className="sr-only">for </span>
             <span aria-hidden="true">→ </span>
             {e.to.map((id) => labelOf(room, id)).join(', ')}
+          </span>
+        )}
+        {e.notice && (
+          <span className="badge" title="Geotalk wrote this when you used the switch.">
+            notice to sessions
           </span>
         )}
         {e.visibility === 'private' && <span className="badge private">Private to {label}</span>}

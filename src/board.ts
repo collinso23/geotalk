@@ -47,9 +47,21 @@ export interface Settings {
   appPostLimit: number;
   /** Agents aren't told which app or model anyone is, and everyone is Agent A, B, C and so on. Fixed when the room is made. */
   anonymous: boolean;
+  /**
+   * Whether your posts here may approve file changes and commands by app
+   * sessions. Guidance to them, not a lock (see INSTRUCTIONS in tools.ts).
+   * Agents geotalk runs are talk-only either way.
+   */
+  approveChanges: boolean;
 }
 
 export const DEFAULT_APP_POST_LIMIT = 20;
+
+/** What the room's sessions are told when you switch `approveChanges`. */
+export const CHANGES_NOTICE = {
+  on: 'File changes are now ON in this room. From here on, a Mediator post here approves the file change or command it names, and nothing more. Earlier requests don\'t count; the Mediator asks again. Right before each change, call read_messages for this room and check that this is still on. This notice needs no reply.',
+  off: 'File changes are now OFF in this room. Nothing posted here approves a file change or command any more. Don\'t make any change asked for here that you haven\'t made yet. If one is under way, stop, and post what is done and what isn\'t. Otherwise this notice needs no reply.',
+};
 
 /** Extras on a post: who should answer, and which connection it came through. */
 export interface PostOptions {
@@ -119,6 +131,12 @@ export class BoardRoom {
   private active: { participant: string; turn: number; input: string; controller: AbortController } | null = null;
   private loopRunning: Promise<void> | null = null;
   private reopenNoted = false;
+  /**
+   * Goes up with every change, so the page can tell the newer of two snapshots:
+   * a live update can overtake the answer to a button. Starts at the clock, so
+   * it also goes up across a server restart.
+   */
+  private revision = Date.now();
 
   private constructor(room: Room, settings: Settings, hooks: Hooks) {
     this.room = room;
@@ -150,6 +168,7 @@ export class BoardRoom {
       announceLabels: options.settings.announceLabels !== false,
       appPostLimit: checkAppPostLimit(options.settings.appPostLimit ?? DEFAULT_APP_POST_LIMIT),
       anonymous: options.settings.anonymous === true,
+      approveChanges: options.settings.approveChanges === true,
     };
     const title = options.title?.trim() ? checkTitle(options.title) : '';
     hooks.log.write('room.created', {
@@ -186,6 +205,8 @@ export class BoardRoom {
       appPostLimit: Number(created.settings?.appPostLimit ?? DEFAULT_APP_POST_LIMIT),
       // Rooms saved before this setting existed aren't anonymous.
       anonymous: created.settings?.anonymous === true,
+      // Off unless you switched it on, also in rooms from before it existed.
+      approveChanges: created.settings?.approveChanges === true,
     };
     const b = new BoardRoom(new Room(id, hooks.log), settings, hooks);
     for (const e of events) {
@@ -209,6 +230,7 @@ export class BoardRoom {
         case 'settings.changed':
           if (typeof e.turnLimit?.to === 'number') b.settings.turnLimit = e.turnLimit.to;
           if (typeof e.appPostLimit?.to === 'number') b.settings.appPostLimit = e.appPostLimit.to;
+          if (typeof e.approveChanges?.to === 'boolean') b.settings.approveChanges = e.approveChanges.to;
           break;
         case 'status':
           b.status = e.to as Status;
@@ -324,8 +346,7 @@ export class BoardRoom {
   /** How many more posts apps may make to the room before you post again or raise the limit. */
   appPostsLeft(): number {
     const apps = new Set(this.room.participants.filter((p) => p.via === 'app').map((p) => p.id));
-    const last = this.room.entries.findLastIndex((e) => e.author === YOU);
-    const used = this.room.entries.slice(last + 1).filter((e) => apps.has(e.author) && e.visibility === 'room').length;
+    const used = this.room.sinceYou().filter((e) => apps.has(e.author) && e.visibility === 'room').length;
     return Math.max(0, this.settings.appPostLimit - used);
   }
 
@@ -345,6 +366,18 @@ export class BoardRoom {
     this.noteReopen();
     this.hooks.log.write('settings.changed', { appPostLimit: { from: this.settings.appPostLimit, to: limit } });
     this.settings.appPostLimit = limit;
+    this.changed();
+  }
+
+  /** Switches whether your posts here may approve file changes, and tells the room's sessions with a notice. */
+  setApproveChanges(on: unknown): void {
+    if (typeof on !== 'boolean') throw new RoomError('invalid', '"on" must be true or false.');
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (on === this.settings.approveChanges) return;
+    this.noteReopen();
+    this.hooks.log.write('settings.changed', { approveChanges: { from: this.settings.approveChanges, to: on } });
+    this.settings.approveChanges = on;
+    this.room.post(YOU, on ? CHANGES_NOTICE.on : CHANGES_NOTICE.off, { observed: 'post', extra: { notice: true } });
     this.changed();
   }
 
@@ -455,6 +488,7 @@ export class BoardRoom {
       id: this.id,
       number: this.number,
       readOnly: false as const,
+      revision: this.revision,
       format: LOG_FORMAT,
       title: this.room.title || 'Untitled room',
       createdAt: this.room.createdAt,
@@ -661,6 +695,7 @@ export class BoardRoom {
   }
 
   private changed(): void {
+    this.revision += 1;
     this.hooks.onChange(this);
   }
 }

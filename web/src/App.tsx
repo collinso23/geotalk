@@ -14,6 +14,13 @@ import type { AppState, Boot, RoomSnapshot, RoomSummary, Summary, View } from '.
 type Live = 'connecting' | 'live' | 'reconnecting';
 type LiveEvent = { type: 'room'; summary: RoomSummary; room: RoomSnapshot } | { type: 'connections'; apps: AppState[] };
 
+/** The views with `next` in place, unless a newer state of that room is already there. */
+function withView(prev: Record<string, View>, next: View): Record<string, View> {
+  const known = prev[next.id];
+  if (known && !known.readOnly && !next.readOnly && known.revision > next.revision) return prev;
+  return { ...prev, [next.id]: next };
+}
+
 export function App() {
   const [boot, setBoot] = useState<Boot | null>(null);
   const [summaries, setSummaries] = useState<Record<string, Summary>>({});
@@ -44,11 +51,11 @@ export function App() {
 
   const loadView = useCallback(async (id: string) => {
     const v = await api<View>(`/api/rooms/${id}`);
-    setViews((prev) => ({ ...prev, [id]: v }));
+    setViews((prev) => withView(prev, v));
   }, []);
 
   const putRoom = useCallback((room: RoomSnapshot, summary?: RoomSummary) => {
-    setViews((prev) => ({ ...prev, [room.id]: room }));
+    setViews((prev) => withView(prev, room));
     if (summary) setSummaries((prev) => ({ ...prev, [room.id]: summary }));
   }, []);
 

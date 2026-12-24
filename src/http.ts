@@ -144,6 +144,7 @@ export function createBoard(deps: BoardDeps) {
     checkAccess: (app) => connections.checkAccess(app),
     isConnected: (app, link) => connections.isConnected(app, link),
     isGone: (app, link) => connections.isGone(app, link),
+    activity: (app, link) => connections.activity(app, link),
     onChange: (fn) => {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -303,6 +304,8 @@ export function createBoard(deps: BoardDeps) {
       return result;
     } catch (err) {
       held = false;
+      // A cancelled wait isn't a refusal.
+      if (err instanceof RoomError && !gone.signal.aborted) connections.refused(caller, name, err.message, room);
       throw err;
     } finally {
       inProgress.delete(gone);
@@ -458,7 +461,7 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit|approve-changes)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
@@ -509,6 +512,9 @@ export function createBoard(deps: BoardDeps) {
           break;
         case 'app-limit':
           b.setAppPostLimit(Number(body?.limit));
+          break;
+        case 'approve-changes':
+          b.setApproveChanges(body?.on);
           break;
       }
       json(res, 200, b.snapshot());
