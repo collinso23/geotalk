@@ -195,16 +195,14 @@ function AppPanel({ state, setup, onApps, onSetup, onOpenRoom, announce }: Panel
             'None'
           ) : (
             <ul>
-              {state.open.map((c) => (
-                <li key={c.id}>
-                  {c.client}, since {fmtWhen(c.openedAt)}
-                  {c.waitingIn
-                    ? ` · waiting in “${state.rooms.find((r) => r.id === c.waitingIn)?.title ?? c.waitingIn}”`
-                    : c.lastTool && c.lastToolAt
-                      ? ` · last used ${c.lastTool}, ${fmtWhen(c.lastToolAt)}`
-                      : ' · hasn’t used geotalk'}
-                </li>
-              ))}
+              {state.open.flatMap((c) =>
+                (c.sessions.length > 0 ? c.sessions : [undefined]).map((s) => (
+                  <li key={`${c.id} ${s?.link ?? ''}`}>
+                    {c.client}, since {fmtWhen(c.openedAt)}
+                    {s?.listening ? ' · listening' : s?.lastTool && s.lastToolAt ? ` · idle, last used ${s.lastTool}, ${fmtWhen(s.lastToolAt)}` : ' · hasn’t used geotalk'}
+                  </li>
+                )),
+              )}
             </ul>
           )}
         </dd>
@@ -219,7 +217,7 @@ function AppPanel({ state, setup, onApps, onSetup, onOpenRoom, announce }: Panel
               {state.rooms.map((r) => (
                 <li key={r.id}>
                   <button type="button" className="link" onClick={() => onOpenRoom(r.id)}>
-                    {r.title}
+                    Room {r.number}: {r.title}
                   </button>
                 </li>
               ))}

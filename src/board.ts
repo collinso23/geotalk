@@ -12,7 +12,9 @@
 import { randomBytes } from 'node:crypto';
 import { AbortedError, AgentError, type Agent, type AgentKind, type AgentResume, type Usage } from './agents.ts';
 import {
+  ANONYMOUS_NOTE,
   checkText,
+  checkTitle,
   firstChars,
   LOG_FORMAT,
   Room,
@@ -43,6 +45,8 @@ export interface Settings {
    * answering each other forever (rule 6).
    */
   appPostLimit: number;
+  /** Agents aren't told which app or model anyone is, and everyone is Agent A, B, C and so on. Fixed when the room is made. */
+  anonymous: boolean;
 }
 
 export const DEFAULT_APP_POST_LIMIT = 20;
@@ -72,6 +76,8 @@ export interface GuestSpec {
   parent?: string;
   /** What reading gives it; conversation if not given. */
   view?: View;
+  /** The session it belongs to (see Participant.link). */
+  link?: string;
 }
 
 export interface Hooks {
@@ -94,6 +100,8 @@ const WAITING_REASON = 'Nothing new for any agent. A post continues the room.';
 export class BoardRoom {
   readonly room: Room;
   readonly settings: Settings;
+  /** "Room 8". Given by the server (see numbers.ts), which keeps it outside the room's log. */
+  number: number | null = null;
   status: Status = 'waiting';
   statusReason = '';
   turnsUsed = 0;
@@ -134,15 +142,16 @@ export class BoardRoom {
   /** Creates a room with you in it, then the given agents in speaking order. Nothing runs until something is posted. */
   static create(
     id: string,
-    options: { title?: string; settings: Omit<Settings, 'appPostLimit'> & Partial<Settings>; agents?: AgentSpec[]; notVisible?: string },
+    options: { title?: string; settings: Pick<Settings, 'turnLimit' | 'announceLabels'> & Partial<Settings>; agents?: AgentSpec[]; notVisible?: string },
     hooks: Hooks,
   ): BoardRoom {
     const settings: Settings = {
       turnLimit: checkLimit(options.settings.turnLimit),
       announceLabels: options.settings.announceLabels !== false,
       appPostLimit: checkAppPostLimit(options.settings.appPostLimit ?? DEFAULT_APP_POST_LIMIT),
+      anonymous: options.settings.anonymous === true,
     };
-    const title = (options.title ?? '').trim().slice(0, 100);
+    const title = options.title?.trim() ? checkTitle(options.title) : '';
     hooks.log.write('room.created', {
       format: LOG_FORMAT,
       id,
@@ -150,7 +159,7 @@ export class BoardRoom {
       settings,
       ...(options.notVisible ? { notVisible: options.notVisible } : {}),
     });
-    const b = new BoardRoom(new Room(id, hooks.log, { title }), settings, hooks);
+    const b = new BoardRoom(new Room(id, hooks.log, { title, anonymous: settings.anonymous }), settings, hooks);
     b.room.join({ id: YOU, who: 'you', via: 'page', label: 'Mediator' });
     for (const spec of options.agents ?? []) b.addAgent(spec);
     b.statusReason = b.waitingReason();
@@ -175,6 +184,8 @@ export class BoardRoom {
       turnLimit: Number(created.settings?.turnLimit ?? 10),
       announceLabels: created.settings?.announceLabels !== false,
       appPostLimit: Number(created.settings?.appPostLimit ?? DEFAULT_APP_POST_LIMIT),
+      // Rooms saved before this setting existed aren't anonymous.
+      anonymous: created.settings?.anonymous === true,
     };
     const b = new BoardRoom(new Room(id, hooks.log), settings, hooks);
     for (const e of events) {
@@ -234,14 +245,26 @@ export class BoardRoom {
     } else {
       if (spec.via !== 'app' && spec.via !== 'fake') throw new RoomError('invalid', '"via" must be "app" or "fake" for a participant that connects itself.');
       if (spec.who === 'you') throw new RoomError('invalid', 'You are already in every room.');
-      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view });
+      this.checkAnonymous(spec);
+      if (this.settings.anonymous && spec.view === 'full') {
+        throw new RoomError('invalid', 'This room is anonymous, and the full view shows models and commands. Choose the conversation view.');
+      }
+      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view, link: spec.link });
     }
     this.changed();
     if (p.agent) this.wake(`${p.label} joined.`);
     return p;
   }
 
+  /** A name typed by hand could say which app or model someone is. */
+  private checkAnonymous(spec: { id?: string; label?: string }): void {
+    if (this.settings.anonymous && (spec.id !== undefined || spec.label !== undefined)) {
+      throw new RoomError('invalid', 'This room is anonymous, so geotalk picks the names. Leave out the id and label.');
+    }
+  }
+
   private addAgent(spec: AgentSpec): Participant {
+    this.checkAnonymous(spec);
     const kinds: AgentKind[] = ['claude', 'codex', 'echo'];
     if (!kinds.includes(spec.kind)) throw new RoomError('invalid', `Choose an agent: ${kinds.join(', ')}.`);
     const parent = spec.parent ? this.room.require(spec.parent) : undefined;
@@ -253,6 +276,13 @@ export class BoardRoom {
       ...this.hooks.describeAgent?.(id, spec.kind),
     };
     return this.room.join({ id, label: spec.label, who: spec.kind, via: spec.kind === 'echo' ? 'fake' : 'geotalk', parent: parent?.id, agent });
+  }
+
+  /** Gives a place back to its session (see Room.relink). */
+  relink(id: string, link: string): void {
+    this.noteReopen();
+    this.room.relink(id, link);
+    this.changed();
   }
 
   // ---- posting and reading ----------------------------------------------------
@@ -303,6 +333,11 @@ export class BoardRoom {
     return `The app post limit is reached: ${this.settings.appPostLimit} posts from apps since the Mediator last posted. The Mediator can post in the room or raise the limit on the geotalk page.`;
   }
 
+  /** The status reason as agents may read it. In an anonymous room, why an agent failed could name its program. */
+  reasonForAgents(): string {
+    return this.settings.anonymous && this.status === 'failed' ? 'An agent failed. Only the user can see why.' : this.statusReason;
+  }
+
   setAppPostLimit(n: number): void {
     const limit = checkAppPostLimit(n);
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
@@ -339,6 +374,15 @@ export class BoardRoom {
   }
 
   // ---- your controls --------------------------------------------------------
+
+  /** Gives the room another name. Its number and id stay. Works for a stopped room too. */
+  rename(title: unknown): void {
+    const name = checkTitle(title);
+    if (name === this.room.title) return;
+    this.noteReopen();
+    this.room.rename(name);
+    this.changed();
+  }
 
   pause(): void {
     if (this.status !== 'running') throw new RoomError('conflict', `Can't pause while ${this.status}.`);
@@ -409,6 +453,7 @@ export class BoardRoom {
     const next = this.status === 'stopped' ? null : this.pickNext();
     return {
       id: this.id,
+      number: this.number,
       readOnly: false as const,
       format: LOG_FORMAT,
       title: this.room.title || 'Untitled room',
@@ -436,6 +481,7 @@ export class BoardRoom {
     const last = this.room.entries.at(-1);
     return {
       id: this.id,
+      number: this.number,
       readOnly: false as const,
       format: LOG_FORMAT,
       title: this.room.title || 'Untitled room',
@@ -571,6 +617,7 @@ export class BoardRoom {
     const p = this.room.require(id);
     const parts: string[] = [];
     if (!this.introduced.has(id)) {
+      if (this.settings.anonymous) parts.push(ANONYMOUS_NOTE);
       if (this.settings.announceLabels) parts.push(`You are ${p.label}. Each message below is labeled with its sender.`);
       const brief = (p.agent?.brief ?? '').trim();
       if (brief) parts.push(brief);

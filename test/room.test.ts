@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkText, Room, YOU, type LoggedEvent } from '../src/room.ts';
+import { checkText, checkTitle, Room, YOU, type LoggedEvent } from '../src/room.ts';
 import { countHidden } from '../src/text.ts';
 
 function makeRoom() {
@@ -99,6 +99,20 @@ test('joins and posts are validated', () => {
   assert.throws(() => room.join({ who: 'codex', via: 'app' }), /Give the participant a label/);
   assert.throws(() => post(room, 'nobody', 'hi'), /No participant "nobody"/);
   assert.throws(() => room.post(YOU, 'hi', { visibility: 'secret' as any, observed: 'post' }), /"visibility" must be/);
+});
+
+test('a new name is one plain line, and is kept', () => {
+  for (const [bad, why] of [['  ', /empty/], ['a\nb', /one line/], ['a\u200Bb', /hidden/], ['x'.repeat(101), /too long/], [5, /must be text/], [undefined, /must be text/]] as const) {
+    assert.throws(() => checkTitle(bad), why);
+  }
+  assert.equal(checkTitle(`  ${'x'.repeat(100)} `), 'x'.repeat(100));
+  const { room, events } = makeRoom();
+  room.rename('Parser');
+  post(room, YOU, 'The first post would have named it');
+  assert.equal(room.title, 'Parser');
+  const copy = new Room('r1', { write: () => assert.fail('a rebuild writes nothing') });
+  for (const line of events) copy.apply(line);
+  assert.equal(copy.title, 'Parser');
 });
 
 test('a room is rebuilt from its own lines', () => {

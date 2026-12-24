@@ -82,7 +82,7 @@ export function App() {
       const before = summariesRef.current[data.room.id];
       // The open room reads its new messages out itself (RoomView).
       if (data.summary.needsYou && !(before && !before.readOnly && before.needsYou) && selectedRef.current !== data.room.id) {
-        announce(`${data.summary.title} needs you.`);
+        announce(`Room ${data.summary.number}, ${data.summary.title}, needs you.`);
       }
       putRoom(data.room, data.summary);
     };
@@ -117,17 +117,19 @@ export function App() {
 
       <div className="layout">
         <aside className="side">
-          <button
-            type="button"
-            className="primary wide"
-            aria-pressed={panel === 'new'}
-            onClick={() => show('new')}
-          >
-            New room
-          </button>
-          <button type="button" className="wide" aria-pressed={panel === 'connections'} onClick={() => show('connections')}>
-            Connections
-          </button>
+          <div className="side-top">
+            <button
+              type="button"
+              className="primary wide"
+              aria-pressed={panel === 'new'}
+              onClick={() => show('new')}
+            >
+              New room
+            </button>
+            <button type="button" className="wide" aria-pressed={panel === 'connections'} onClick={() => show('connections')}>
+              Connections
+            </button>
+          </div>
           <RoomList summaries={Object.values(summaries)} selected={selected} onSelect={select} />
           <section className="panel note" aria-labelledby="note-h">
             <h2 id="note-h">What this board can't see</h2>
@@ -158,7 +160,7 @@ export function App() {
             view.readOnly ? (
               <ArchiveView log={view} runsDir={boot.runsDir} />
             ) : (
-              <RoomView room={view} boot={boot} announce={announce} onUpdate={(room) => putRoom(room)} />
+              <RoomView room={view} boot={boot} apps={apps ?? []} announce={announce} onUpdate={(room) => putRoom(room)} />
             )
           ) : (
             <div className="empty">{selected ? 'Loading…' : 'Create a room, or pick one from the list.'}</div>

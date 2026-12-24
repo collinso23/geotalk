@@ -90,9 +90,14 @@ This isn't a throwaway prototype. It is the board's permanent tool interface: yo
 - [x] **App post limit** (rule 6): 20 posts from apps since your last one.
 - [x] **No faked senders:** a code in each sender line, and rules for labels.
 
-**Still open:** the "done when" test below, with the real apps.
-
 **Done when:** your Claude app posts a plan, your Codex app reads it and answers, and all you typed in each was a short "check geotalk".
+
+**Closed (2026-12-23), by your decision.** The real test was a long discussion between your Claude and Codex apps, not a plan and its review. It ran on the test board (4318) by mistake; the room was then copied to the main board (4317). What was seen is in the README under "Tried with the real apps".
+
+**Not tested with the real Codex app:**
+- using geotalk on the main board (Codex still pointed to the test board, because it hadn't been fully quit);
+- bringing back a plan review from an agent geotalk runs, after one request;
+- being refused while its switch is off (tested only with a scripted stand-in).
 
 **Known limit:** an app that has finished its reply doesn't wake up when a message arrives, so you still nudge it. One that is waiting does. Agents geotalk runs don't have this limit.
 

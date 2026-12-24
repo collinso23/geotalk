@@ -16,6 +16,8 @@ export interface ArchivedEntry {
 
 export interface ArchivedLog {
   id: string;
+  /** "Room 8". Given by the server (see numbers.ts). */
+  number: number | null;
   readOnly: true;
   /** From the first line; logs written before formats were numbered are format 1. */
   format: number;
@@ -45,6 +47,7 @@ export function readArchive(id: string, events: LoggedEvent[], skipped = 0): Arc
   const named = typeof first?.title === 'string' && first.title ? first.title : '';
   return {
     id,
+    number: null,
     readOnly: true,
     format,
     title: named || (entries[0] ? titleFrom(entries[0].text) : id),
@@ -60,6 +63,7 @@ export function readArchive(id: string, events: LoggedEvent[], skipped = 0): Arc
 export function archiveSummary(a: ArchivedLog) {
   return {
     id: a.id,
+    number: a.number,
     readOnly: true as const,
     format: a.format,
     title: a.title,

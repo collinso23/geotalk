@@ -17,6 +17,10 @@ export const LOG_FORMAT = 2;
 /** You, the person at the page. Every room has you as a participant. */
 export const YOU = 'you';
 
+/** What each agent in an anonymous room is told, once. */
+export const ANONYMOUS_NOTE =
+  "This room is anonymous. Don't say or ask which model, app or company anyone is, yourself included, and don't claim to be something you're not.";
+
 export type Who = 'claude' | 'codex' | 'you' | 'echo';
 /** How a participant is connected: page = you; app = a standalone app (Stage 2); geotalk = run by geotalk; fake = echo or a test fake. */
 export type Via = 'page' | 'app' | 'geotalk' | 'fake';
@@ -64,6 +68,13 @@ export interface Participant {
   label: string;
   parent?: string;
   joinedAt: string;
+  /**
+   * App sessions: which session this place belongs to. The app's own session
+   * id, or the id of its helper's connection when the app gives none (see
+   * connections.ts). Never shown to agents. Absent on places added by hand and
+   * on those saved before sessions were told apart.
+   */
+  link?: string;
   /** Present exactly when geotalk runs this participant. */
   agent?: AgentRecord;
   /**
@@ -83,7 +94,7 @@ export interface Entry {
   at: string;
   /** Who should answer (participant ids). Everyone still sees the entry; absent means it's for everyone. */
   to?: string[];
-  /** Which connection posted it, for apps connected through the board tools: two sessions of one app share a name. */
+  /** Which connection posted it, for apps connected through the board tools. */
   connection?: string;
   /** Replies from agents geotalk runs: */
   turn?: number;
@@ -120,6 +131,7 @@ export interface JoinSpec {
   parent?: string;
   agent?: AgentRecord;
   view?: View;
+  link?: string;
 }
 
 /** invalid → 400, missing → 404, conflict → 409 at the HTTP layer. */
@@ -145,6 +157,23 @@ export function checkText(text: unknown): string {
   return body;
 }
 
+/** The names in the row every agent shares: A to Z, then AA, AB and so on. */
+export function letters(n: number): string {
+  return (n >= 26 ? letters(Math.floor(n / 26) - 1) : '') + String.fromCharCode(65 + (n % 26));
+}
+
+export const MAX_TITLE = 100;
+
+/** Validates a room's name as you type it: one plain line, not blank, not too long. */
+export function checkTitle(title: unknown): string {
+  if (typeof title !== 'string') throw new RoomError('invalid', 'The name must be text.');
+  const name = title.trim();
+  if (!name) throw new RoomError('invalid', 'The name is empty.');
+  if (name.length > MAX_TITLE) throw new RoomError('invalid', `The name is too long (max ${MAX_TITLE} characters).`);
+  if (!isPlainLine(name)) throw new RoomError('invalid', 'The name must be one line, without hidden characters.');
+  return name;
+}
+
 function slug(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30);
 }
@@ -166,6 +195,8 @@ export class Room {
   readonly id: string;
   title: string;
   createdAt: string;
+  /** Agents here don't learn which app or model anyone is. Fixed when the room is made. */
+  anonymous: boolean;
   /** True when rebuilt from its log after a server restart. */
   restored = false;
   readonly participants: Participant[] = [];
@@ -175,11 +206,12 @@ export class Room {
   readonly lastReadAt: Record<string, string> = {};
   private readonly log: EventLog;
 
-  constructor(id: string, log: EventLog, init: { title?: string; createdAt?: string } = {}) {
+  constructor(id: string, log: EventLog, init: { title?: string; createdAt?: string; anonymous?: boolean } = {}) {
     this.id = id;
     this.log = log;
     this.title = init.title ?? '';
     this.createdAt = init.createdAt ?? new Date().toISOString();
+    this.anonymous = init.anonymous === true;
   }
 
   participant(id: string): Participant | undefined {
@@ -190,6 +222,16 @@ export class Room {
     const p = typeof id === 'string' ? this.participant(id) : undefined;
     if (!p) throw new RoomError('missing', `No participant "${String(id)}" in this room.`);
     return p;
+  }
+
+  /** The place an app's session has here, if it has one. */
+  placeOf(app: Who, link: string): Participant | undefined {
+    return this.participants.find((p) => p.via === 'app' && p.who === app && p.link === link);
+  }
+
+  /** Someone by id, or by name with case and look-alike letters folded together. */
+  named(name: string): Participant | undefined {
+    return this.participant(name) ?? this.participants.find((p) => foldName(p.label) === foldName(name));
   }
 
   labelOf(id: string): string {
@@ -210,9 +252,9 @@ export class Room {
       for (let n = 2; ; n++) if (!this.participant(`${base}-${n}`)) return `${base}-${n}`;
     };
     if (spec.parent) return free(`${spec.parent}.${slug(spec.label ?? '') || 'sub'}`);
-    if (spec.agent) {
-      for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') if (!this.participant(letter)) return letter;
-      return free('agent');
+    // One row of letters for everyone, so a session and an agent never share one.
+    if (spec.agent || this.anonymous) {
+      for (let n = 0; ; n++) if (!this.named(letters(n)) && !this.named(`Agent ${letters(n)}`)) return letters(n);
     }
     const base = slug(spec.label ?? '');
     if (!base) throw new RoomError('invalid', 'Give the participant a label.');
@@ -245,17 +287,36 @@ export class Room {
     if (own.length > 60) throw new RoomError('invalid', 'The label is too long (max 60 characters).');
     const parent = spec.parent === undefined || spec.parent === '' ? undefined : this.require(spec.parent);
     const id = this.resolveId({ ...spec, label: own, parent: parent?.id });
-    let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent ? `Agent ${id}` : id);
+    let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent || (this.anonymous && id !== YOU) ? `Agent ${id}` : id);
     if (parent) label = `${parent.label} › ${label}`;
     this.checkLabel(own, label, id === YOU && spec.who === 'you');
     const participant: Participant = { id, who: spec.who, via: spec.via, label, joinedAt: new Date().toISOString() };
     if (parent) participant.parent = parent.id;
+    if (spec.link) participant.link = spec.link;
     if (spec.agent) participant.agent = spec.agent;
     else if (id !== YOU) participant.view = spec.view ?? 'conversation';
     this.participants.push(participant);
     this.readUpTo[id] = 0;
     this.log.write('participant.joined', { participant });
     return participant;
+  }
+
+  rename(title: string): void {
+    this.log.write('room.renamed', { from: this.title, to: title });
+    this.title = title;
+  }
+
+  /** Gives a place to a session that came back for it. A session has one place per room, so it leaves any other. */
+  relink(id: string, link: string): void {
+    const p = this.require(id);
+    this.setLink(p, link);
+    this.log.write('participant.linked', { participant: id, link });
+  }
+
+  private setLink(p: Participant, link: string): void {
+    const other = this.placeOf(p.who, link);
+    if (other) delete other.link;
+    p.link = link;
   }
 
   /** Adds an entry. Text checks for posts from outside are in checkText; agent replies are kept exactly as received. */
@@ -289,9 +350,13 @@ export class Room {
     return this.entries.slice(from, Math.max(from, upTo)).filter((e) => e.author !== reader && this.canSee(reader, e));
   }
 
-  /** Whether anything `reader` hasn't read yet is waiting for it: an entry from you, for everyone, or naming it. */
+  /** The oldest entry `reader` hasn't read yet that is waiting for it: one from you, for everyone, or naming it. */
+  firstNeeded(reader: string): Entry | undefined {
+    return this.unread(reader).find((e) => !e.to || e.to.includes(reader) || e.author === YOU);
+  }
+
   needs(reader: string): boolean {
-    return this.unread(reader).some((e) => !e.to || e.to.includes(reader) || e.author === YOU);
+    return this.firstNeeded(reader) !== undefined;
   }
 
   /** Whether an entry since your last post names you as the one to answer. */
@@ -352,7 +417,11 @@ export class Room {
   /** An entry as `reader` gets it from a read: the whole record for you and for the full view, else the conversation only. */
   asRead(reader: string, entry: Entry): ReadEntry {
     const label = this.labelOf(entry.author);
-    if (reader === YOU || this.participant(reader)?.view === 'full') return { ...entry, label };
+    if (reader === YOU) return { ...entry, label };
+    if (this.participant(reader)?.view === 'full') {
+      const { connection: _connection, ...rest } = entry; // ids of sessions are for you only
+      return { ...rest, label };
+    }
     return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to ? { to: entry.to } : {}) };
   }
 
@@ -362,12 +431,23 @@ export class Room {
       case 'room.created':
         if (typeof e.title === 'string' && e.title) this.title = e.title;
         if (typeof e.at === 'string') this.createdAt = e.at;
+        this.anonymous = e.settings?.anonymous === true;
+        return true;
+      case 'room.renamed':
+        if (typeof e.to !== 'string' || !e.to) return false;
+        this.title = e.to;
         return true;
       case 'participant.joined': {
         const p = e.participant as Participant | undefined;
         if (!p || typeof p.id !== 'string' || this.participant(p.id)) return false;
         this.participants.push(p);
         this.readUpTo[p.id] ??= 0;
+        return true;
+      }
+      case 'participant.linked': {
+        const p = typeof e.participant === 'string' ? this.participant(e.participant) : undefined;
+        if (!p || typeof e.link !== 'string') return false;
+        this.setLink(p, e.link);
         return true;
       }
       case 'entry.posted': {

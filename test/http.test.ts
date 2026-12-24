@@ -2,7 +2,7 @@
 // echo agents (no process, no tokens); Claude and Codex are listed as missing.
 
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdtempSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,7 +28,7 @@ const tempRuns = () => mkdtempSync(join(tmpdir(), 'geotalk-runs-'));
 test('create a room, post as you, and read it back as a participant that joined', async () => {
   const s = await startBoard(tempRuns());
   try {
-    const created = await s.call('POST', '/api/rooms', { title: 'Plan room' });
+    const created = await s.call('POST', '/api/rooms', { title: 'Plan room', anonymous: false });
     assert.equal(created.status, 201);
     const id = created.body.id;
     assert.deepEqual(created.body.participants.map((p: any) => p.id), ['you']);
@@ -56,7 +56,7 @@ test('create a room, post as you, and read it back as a participant that joined'
 test('private posts reach only their author and you', async () => {
   const s = await startBoard(tempRuns());
   try {
-    const id = (await s.call('POST', '/api/rooms', {})).body.id;
+    const id = (await s.call('POST', '/api/rooms', { anonymous: false })).body.id;
     await s.call('POST', `/api/rooms/${id}/join`, { who: 'codex', via: 'app', id: 'codex', label: 'Codex' });
     await s.call('POST', `/api/rooms/${id}/join`, { who: 'claude', via: 'app', id: 'claude', label: 'Claude' });
     await s.call('POST', `/api/rooms/${id}/post`, { as: 'codex', text: 'scratch', visibility: 'private' });
@@ -146,7 +146,7 @@ test('a restarted board lists the same rooms', async () => {
 test('reading through the route gives each participant its own view', async () => {
   const s = await startBoard(tempRuns());
   try {
-    const created = await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo', brief: 'Keep it short.' }], turnLimit: 1, opening: 'Hi' });
+    const created = await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo', brief: 'Keep it short.' }], turnLimit: 1, opening: 'Hi', anonymous: false });
     const id = created.body.id;
     let room = created.body;
     for (let i = 0; i < 100 && room.status !== 'finished'; i++) {
@@ -221,7 +221,7 @@ test('tools over the route: joining, the switch, and the log, across a restart',
   const runs = tempRuns();
   let s = await startBoard(runs);
   try {
-    const id = (await s.call('POST', '/api/rooms', { title: 'Tools' })).body.id;
+    const id = (await s.call('POST', '/api/rooms', { title: 'Tools', anonymous: false })).body.id;
     await s.call('POST', '/api/connections/hello', { connection: 'conn-12345', as: 'codex', client: 'Codex 0.180' });
     const tool = (name: string, args: unknown, as = 'codex') => s.call('POST', `/api/tools/${name}`, { as, connection: 'conn-12345', args });
     assert.equal((await tool('post_message', { room: id, text: 'Hi' })).body.you_are, 'Codex app');
@@ -229,7 +229,11 @@ test('tools over the route: joining, the switch, and the log, across a restart',
     assert.equal((await tool('post_message', { room: id })).status, 400);
     assert.equal((await tool('read_messages', { room: 'nope' })).status, 404);
     const app = async () => (await s.call('GET', '/api/connections')).body.apps.find((a: any) => a.app === 'codex');
-    assert.deepEqual([(await app()).rooms, (await app()).open[0].client], [[{ id, title: 'Tools' }], 'Codex 0.180']);
+    const nameless = await s.call('POST', '/api/tools/list_rooms', { as: 'codex', args: {} });
+    assert.equal(nameless.status, 400);
+    assert.match(nameless.body.error, /which session it comes from/);
+    assert.equal((await s.call('POST', '/api/tools/list_rooms', { as: 'codex', connection: 'conn-12345', session: 'not an id', args: {} })).status, 400);
+    assert.deepEqual([(await app()).rooms, (await app()).open[0].client], [[{ id, number: 1, title: 'Tools' }], 'Codex 0.180']);
 
     assert.equal((await s.call('POST', '/api/connections/codex/access', { on: 'no' })).status, 400);
     await s.call('POST', '/api/connections/codex/access', { on: false });
@@ -244,6 +248,152 @@ test('tools over the route: joining, the switch, and the log, across a restart',
     assert.deepEqual((await s.call('GET', '/api/rooms')).body.map((r: any) => r.id), [id], 'the connections log is not taken for a room');
     assert.equal((await s.call('GET', `/api/rooms/${id}`)).body.settings.appPostLimit, 5);
   } finally {
+    await s.close();
+  }
+});
+
+test('a new room is anonymous unless you say otherwise, and then takes no names typed by hand and no full view', async () => {
+  const runs = tempRuns();
+  let s = await startBoard(runs);
+  try {
+    const { id, settings } = (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }] })).body;
+    assert.equal(settings.anonymous, true);
+    assert.equal((await s.call('POST', '/api/rooms', { anonymous: 'no' })).status, 400);
+    assert.equal((await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo', label: 'Claude' }] })).status, 400);
+    const join = (body: object) => s.call('POST', `/api/rooms/${id}/join`, body);
+    const guest = { who: 'codex', via: 'app' };
+    for (const body of [{ ...guest, label: 'Codex' }, { ...guest, id: 'codex' }, { ...guest, view: 'full' }, { agent: { kind: 'echo' }, label: 'Claude' }, { agent: { kind: 'echo' }, parent: 'A', label: 'Claude' }]) {
+      const refused = await join(body);
+      assert.equal(refused.status, 400, JSON.stringify(body));
+      assert.match(refused.body.error, /anonymous/);
+    }
+    const joined = (await join(guest)).body;
+    assert.deepEqual([joined.id, joined.label], ['B', 'Agent B']);
+    assert.equal((await join({ agent: { kind: 'echo' } })).body.label, 'Agent C');
+    assert.equal((await join({ agent: { kind: 'echo' }, parent: 'A' })).body.label, 'Agent A › sub');
+    const open = (await s.call('POST', '/api/rooms', { anonymous: false })).body;
+    await s.close();
+    s = await startBoard(runs);
+    assert.equal((await s.call('GET', `/api/rooms/${id}`)).body.settings.anonymous, true, 'kept in the log');
+    assert.equal((await s.call('GET', `/api/rooms/${open.id}`)).body.settings.anonymous, false);
+  } finally {
+    await s.close();
+  }
+});
+
+test('rooms are numbered in the order they were made, and a number is never used again', async () => {
+  const runs = tempRuns();
+  let s = await startBoard(runs);
+  const made: string[] = [];
+  const make = async (title: string) => {
+    const { body } = await s.call('POST', '/api/rooms', { title });
+    made.push(body.id);
+    await new Promise((r) => setTimeout(r, 5)); // the order goes by the time they were made
+    return body.number;
+  };
+  const numbers = async () => Object.fromEntries((await s.call('GET', '/api/rooms')).body.map((r: any) => [r.title, r.number]));
+  try {
+    assert.deepEqual([await make('one'), await make('two'), await make('three')], [1, 2, 3]);
+    await s.close();
+
+    // As if these rooms were from before numbers: the log of numbers isn't there, and an older log is.
+    rmSync(join(runs, 'board', 'rooms.jsonl'));
+    copyFileSync(join(PROJECT_ROOT, 'test', 'fixtures', 'format1-conversation.jsonl'), join(runs, 'old.jsonl'));
+    const before = made.map((id) => readFileSync(join(runs, `${id}.jsonl`), 'utf8'));
+    s = await startBoard(runs);
+    const { one, two, three, ...rest } = await numbers();
+    assert.deepEqual([Object.values(rest), one, two, three], [[1], 2, 3, 4], 'oldest first, read-only logs included');
+    assert.equal((await s.call('GET', '/api/rooms/old')).body.number, 1);
+    assert.deepEqual(made.map((id) => readFileSync(join(runs, `${id}.jsonl`), 'utf8')), before, "no room's own log is touched");
+    await s.close();
+
+    rmSync(join(runs, `${made[2]}.jsonl`));
+    s = await startBoard(runs);
+    assert.equal(await make('four'), 5, "a deleted room's number stays used");
+    await s.close();
+    s = await startBoard(runs);
+    assert.deepEqual([(await numbers()).two, (await numbers()).four], [3, 5]);
+  } finally {
+    await s.close();
+  }
+});
+
+test('a renamed room keeps its name and number after a restart; the tools take the number', async () => {
+  const runs = tempRuns();
+  copyFileSync(join(PROJECT_ROOT, 'test', 'fixtures', 'format1-conversation.jsonl'), join(runs, 'old.jsonl'));
+  let s = await startBoard(runs);
+  try {
+    const { id, number } = (await s.call('POST', '/api/rooms', {})).body;
+    assert.equal(number, 2);
+    const rename = (title: unknown, room = id) => s.call('POST', `/api/rooms/${room}/rename`, { title });
+    const done = await rename('  Parser plan ');
+    assert.deepEqual([done.status, done.body.title, done.body.number], [200, 'Parser plan', 2]);
+    await s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Not the title' });
+    for (const bad of ['', 'two\nlines', 'x'.repeat(101), undefined]) assert.equal((await rename(bad)).status, 400);
+    assert.equal((await rename('x', 'old')).status, 409, 'an older log is read-only');
+    await s.call('POST', `/api/rooms/${id}/stop`, {});
+    assert.equal((await rename('Parser plan, done')).status, 200, 'a stopped room can be renamed');
+    await s.close();
+    s = await startBoard(runs);
+    const room = (await s.call('GET', `/api/rooms/${id}`)).body;
+    assert.deepEqual([room.title, room.number, room.status], ['Parser plan, done', 2, 'stopped']);
+
+    const open = (await s.call('POST', '/api/rooms', { title: 'Open' })).body;
+    const tool = (name: string, args: unknown) => s.call('POST', `/api/tools/${name}`, { as: 'codex', connection: 'conn-12345', args });
+    assert.equal((await tool('list_rooms', {})).body.rooms[0].room, '3');
+    for (const asked of [3, '3', open.id]) assert.equal((await tool('read_messages', { room: asked })).body.room, '3');
+    assert.match((await tool('read_messages', { room: 1 })).body.error, /older format/);
+    for (const asked of [9, '03', ' 3', '3.0', 'three']) assert.equal((await tool('read_messages', { room: asked })).status, 404, `${asked}`);
+    const logged = readFileSync(join(runs, 'board', 'connections.jsonl'), 'utf8').split('\n').filter((l) => l.includes('read_messages')).map((l) => JSON.parse(l).room);
+    assert.deepEqual(logged.slice(0, 4), [open.id, open.id, open.id, 'old'], 'the log has the long ids');
+  } finally {
+    await s.close();
+  }
+});
+
+test('you can add a connected session to a room, and the page can tell which one it is', async () => {
+  const s = await startBoard(tempRuns());
+  try {
+    const make = async (body: object) => (await s.call('POST', '/api/rooms', body)).body.id;
+    const [one, two] = [await make({}), await make({ opening: 'Hello' })];
+    const caller = { as: 'claude', connection: 'conn-12345', session: 'session-abc' };
+    const tool = (name: string, args: unknown = {}, more = {}) => s.call('POST', `/api/tools/${name}`, { ...caller, args, ...more });
+    const session = async () => (await s.call('GET', '/api/connections')).body.apps[0].open[0]?.sessions[0];
+    const add = (id: string, link = 'session-abc') => s.call('POST', `/api/rooms/${id}/join`, { session: link });
+    await s.call('POST', '/api/connections/hello', { ...caller, sessions: ['session-abc'] });
+    assert.equal((await add(two)).status, 409, 'it has not used geotalk yet');
+    await tool('read_messages', { room: 1 });
+    assert.deepEqual((await session()).place, { number: 1, label: 'Agent A' });
+
+    const waiting = tool('wait_for_messages', {}, { holdMs: 5_000 });
+    while (!(await session()).listening) await new Promise((r) => setTimeout(r, 5));
+    const added = await add(two);
+    assert.deepEqual([added.status, added.body.label, added.body.who], [201, 'Agent A', 'claude']);
+    const heard = (await waiting).body;
+    assert.deepEqual([heard.room, heard.messages[0].text], ['2', 'Hello']);
+    assert.deepEqual((await session()).place, { number: 2, label: 'Agent A' }, 'its latest room');
+    assert.match((await add(two)).body.error, /already in this room/);
+    assert.match((await add(one, 'someone-else')).body.error, /isn't connected/);
+    assert.equal((await tool('read_messages', { room: 2 }, { session: undefined, connection: 'conn-99999' })).body.you_are, 'Agent B');
+  } finally {
+    await s.close();
+  }
+});
+
+test('a page hears which sessions are open as soon as it connects', async () => {
+  const s = await startBoard(tempRuns());
+  const stop = new AbortController();
+  try {
+    await s.call('POST', '/api/connections/hello', { as: 'codex', connection: 'conn-12345', client: 'Codex 1' });
+    const res = await fetch(`http://127.0.0.1:${s.port}/api/events`, { signal: stop.signal });
+    let seen = '';
+    for await (const chunk of res.body!) {
+      seen += Buffer.from(chunk).toString();
+      if (seen.includes('"type":"connections"')) break;
+    }
+    assert.match(seen, /"client":"Codex 1"/);
+  } finally {
+    stop.abort();
     await s.close();
   }
 });

@@ -7,10 +7,20 @@ import type { RoomSnapshot } from '../types.ts';
  * before you post again. The turn limit doesn't count those. A room without
  * agents geotalk runs has no turn controls, so its Stop button is here.
  */
-export function AppLimit({ room, hasAgents, onUpdate }: { room: RoomSnapshot; hasAgents: boolean; onUpdate: (room: RoomSnapshot) => void }) {
+interface Props {
+  room: RoomSnapshot;
+  hasAgents: boolean;
+  /** How many of the room's sessions are waiting now. */
+  listening: number;
+  onUpdate: (room: RoomSnapshot) => void;
+}
+
+export function AppLimit({ room, hasAgents, listening, onUpdate }: Props) {
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState('');
   const stopped = room.status === 'stopped';
+  const spent = room.appPostsLeft === 0 && !stopped;
+  const waiting = listening === 0 ? 'Post in the room or raise the limit.' : `${listening} session${listening === 1 ? ' is' : 's are'} waiting for you.`;
 
   async function act(action: string, body: object) {
     try {
@@ -25,8 +35,8 @@ export function AppLimit({ room, hasAgents, onUpdate }: { room: RoomSnapshot; ha
 
   return (
     <div className="app-limit">
-      <span className={room.appPostsLeft === 0 ? 'spent' : undefined}>
-        {room.appPostsLeft === 0 ? 'App post limit reached. Post in the room or raise it.' : `Apps can post ${room.appPostsLeft} more before you post again`}
+      <span className={spent ? 'spent' : undefined}>
+        {spent ? `App posts used up. ${waiting}` : `Apps can post ${room.appPostsLeft} more before you post again`}
       </span>
       <span className="limit">
         <label htmlFor="app-limit-input">App post limit</label>
@@ -51,7 +61,7 @@ export function AppLimit({ room, hasAgents, onUpdate }: { room: RoomSnapshot; ha
             className="danger"
             aria-disabled={stopped}
             onClick={() => {
-              if (!stopped && confirm('Stop this room? Apps waiting in it are told, and the room cannot be resumed.')) act('stop', {});
+              if (!stopped && confirm('Stop this room? It cannot be resumed.')) act('stop', {});
             }}
           >
             Stop room

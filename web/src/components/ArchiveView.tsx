@@ -20,7 +20,7 @@ export function ArchiveView({ log, runsDir }: { log: ArchivedLog; runsDir: strin
     <article className="room" aria-labelledby="archive-h">
       <div className="controls">
         <h2 id="archive-h" tabIndex={-1} ref={heading}>
-          {log.title}
+          <span className="room-number">Room {log.number}</span> {log.title}
         </h2>
         <p className="reason">
           <span className="badge readonly">read-only</span> Older log format ({log.format}). Geotalk shows it as it was saved and doesn't continue it.

@@ -92,7 +92,21 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .layout { grid-template-columns: 1fr; }
 }
 
-.side { display: flex; flex-direction: column; gap: 16px; }
+.side, .side-top { display: flex; flex-direction: column; gap: 16px; }
+/* Beside a long room, the panel stays in view and scrolls on its own, with its two buttons always on top. */
+@media (min-width: 901px) {
+  .side {
+    position: sticky;
+    top: 52px;
+    max-height: calc(100vh - 53px);
+    overflow-y: auto;
+    scroll-padding-top: 130px;
+    /* Room for the panels' edges and focus outlines, which the scroll area would cut off. */
+    margin: -20px -6px;
+    padding: 0 6px 20px;
+  }
+  .side-top { position: sticky; top: 0; z-index: 1; background: var(--bg); padding: 20px 0 4px; }
+}
 
 .panel {
   background: var(--panel);
@@ -202,6 +216,12 @@ button.danger { color: var(--bad); }
   padding: 12px 14px;
   margin-bottom: 16px;
 }
+.title-line { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin-bottom: 6px; }
+.title-line h2 { margin: 0; overflow-wrap: anywhere; }
+.room-number { color: var(--muted); font-weight: 400; margin-right: 4px; }
+.rename { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.rename input { flex: 1 1 240px; min-width: 0; }
+.controls .result { margin: 0 0 6px; }
 .status-line { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
 .turns { font-weight: 600; }
 .next { color: var(--muted); }

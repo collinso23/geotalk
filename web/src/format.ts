@@ -1,5 +1,5 @@
 import type { Observed } from '../../src/room.ts';
-import type { ParticipantView, RoomSnapshot } from './types.ts';
+import type { AppState, ParticipantView, RoomSnapshot } from './types.ts';
 
 export const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -27,6 +27,15 @@ export const VIA_TEXT: Record<ParticipantView['via'], string> = {
   geotalk: 'run by geotalk',
   fake: 'fake (no model)',
 };
+
+export type SessionState = 'listening' | 'idle' | 'not connected';
+
+/** What a participant's app session is doing now. Two programs can serve one session, so either may be the one waiting. */
+export function sessionState(apps: AppState[], p: ParticipantView): SessionState {
+  const all = apps.filter((a) => a.app === p.who).flatMap((a) => a.open.flatMap((c) => c.sessions));
+  const mine = all.filter((s) => s.link === p.link);
+  return mine.some((s) => s.listening) ? 'listening' : mine.length > 0 ? 'idle' : 'not connected';
+}
 
 export function labelOf(room: RoomSnapshot, id: string): string {
   return room.participants.find((p) => p.id === id)?.label ?? id;

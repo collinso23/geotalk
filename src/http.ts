@@ -11,11 +11,12 @@ import type { Agent, AgentKind, AgentResume } from './agents.ts';
 import { archiveSummary, readArchive, type ArchivedLog } from './archive.ts';
 import { BoardRoom, type AgentSpec, type GuestSpec, type Hooks } from './board.ts';
 import type { AgentInfo } from './config.ts';
-import { Connections, connectionsLog, type AppConnections } from './connections.ts';
+import { Connections, connectionsLog, linkOf, type AppConnections, type Caller, type Connection, type Session } from './connections.ts';
 import type { Installer, Setup, Target } from './install.ts';
 import { JsonlLog, readLog } from './log.ts';
-import { LOG_FORMAT, MAX_TEXT, RoomError, type AgentRecord, type Participant } from './room.ts';
-import { APPS, isApp, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
+import { RoomNumbers } from './numbers.ts';
+import { LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
+import { APPS, isApp, isRoom, joined, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
   /** This is the test board, not the one to use every day. Only the name on the page differs. */
@@ -30,12 +31,20 @@ export interface BoardDeps {
   makeAgent: (roomId: string, participant: Participant, resume?: AgentResume) => Agent;
   /** Path, version, flags and work folder, recorded in the log when an agent joins. */
   describeAgent: (roomId: string, participantId: string, kind: AgentKind) => Partial<AgentRecord>;
+  /** The clock, for tests. */
+  now?: () => number;
   /** Connect and Disconnect. Left out, the page can't change the apps' settings. */
   installer?: Installer;
 }
 
 /** One app on the Connections page: its sessions, your switch, and the rooms it has joined. */
-export type AppState = AppConnections & { rooms: { id: string; title: string }[] };
+export type AppState = Omit<AppConnections, 'open'> & {
+  open: (Omit<Connection, 'sessions'> & { sessions: SessionView[] })[];
+  rooms: { id: string; number: number | null; title: string }[];
+};
+
+/** A session, with its name in the room it was last active in, so you can tell which one it is. */
+export type SessionView = Session & { place: { number: number | null; label: string } | null };
 
 export class HttpError extends Error {
   readonly status: number;
@@ -84,6 +93,12 @@ function optional(value: unknown, max: number, field: string): string | undefine
   return t ? t : undefined;
 }
 
+function flag(value: unknown, otherwise: boolean, field: string): boolean {
+  if (value === undefined) return otherwise;
+  if (typeof value !== 'boolean') throw new HttpError(400, `${field} must be true or false.`);
+  return value;
+}
+
 /** The participant a post or read is made as. */
 function who(body: any): string {
   const as = text(body?.as, 40, '"as"').trim();
@@ -111,9 +126,11 @@ export function createBoard(deps: BoardDeps) {
   /** Waits in progress (see waitForMessages): told about every room and switch change. */
   const listeners = new Set<() => void>();
   const inProgress = new Set<AbortController>();
-  // In a subfolder, so loadSaved doesn't take it for a room.
+  // These logs are in a subfolder, so loadSaved doesn't take them for rooms.
+  const numbers = new RoomNumbers(join(deps.runsDir, 'board', 'rooms.jsonl'));
   const connections = new Connections({
     ...connectionsLog(join(deps.runsDir, 'board', 'connections.jsonl')),
+    now: deps.now,
     onChange: () => {
       broadcastConnections();
       for (const fn of listeners) fn();
@@ -123,20 +140,34 @@ export function createBoard(deps: BoardDeps) {
   expiry.unref();
   const tools: ToolContext = {
     rooms: () => [...rooms.values()],
-    isArchived: (id) => archives.has(id),
+    isArchived: (room) => [...archives.values()].some((a) => isRoom(a, room)),
     checkAccess: (app) => connections.checkAccess(app),
+    isConnected: (app, link) => connections.isConnected(app, link),
+    isGone: (app, link) => connections.isGone(app, link),
     onChange: (fn) => {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
   };
 
+  function latestPlace(app: AppKind, link: string): SessionView['place'] {
+    let latest: { at: string; place: SessionView['place'] } = { at: '', place: null };
+    for (const { room, number } of rooms.values()) {
+      const p = room.placeOf(app, link);
+      if (!p) continue;
+      const at = [p.joinedAt, room.lastReadAt[p.id] ?? '', room.entries.findLast((e) => e.author === p.id)?.at ?? ''].sort()[2];
+      if (at > latest.at) latest = { at, place: { number, label: p.label } };
+    }
+    return latest.place;
+  }
+
   function appStates(): AppState[] {
     return connections.snapshot().map((c) => ({
       ...c,
+      open: c.open.map((o) => ({ ...o, sessions: o.sessions.map((s) => ({ ...s, place: latestPlace(c.app, s.link) })) })),
       rooms: [...rooms.values()]
         .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app))
-        .map((b) => ({ id: b.id, title: b.room.title || 'Untitled room' }))
+        .map((b) => ({ id: b.id, number: b.number, title: b.room.title || 'Untitled room' }))
         .sort((a, b) => b.id.localeCompare(a.id)),
     }));
   }
@@ -184,6 +215,10 @@ export function createBoard(deps: BoardDeps) {
         notes.push(`Not loaded: ${name} (${err instanceof Error ? err.message : String(err)})`);
       }
     }
+    // Rooms without a number get one, in the order they were made.
+    const made = (r: BoardRoom | ArchivedLog) => (r instanceof BoardRoom ? r.room.createdAt : (r.createdAt ?? ''));
+    const all = [...rooms.values(), ...archives.values()].sort((a, b) => made(a).localeCompare(made(b)) || a.id.localeCompare(b.id));
+    for (const r of all) r.number = numbers.of(r.id);
     return { rooms: rooms.size, archived: archives.size, notes };
   }
 
@@ -215,14 +250,16 @@ export function createBoard(deps: BoardDeps) {
     if (list.length > MAX_AGENTS) throw new HttpError(400, `At most ${MAX_AGENTS} agents per room.`);
     const agents = list.map((a, i) => agentSpec(a, `Agent ${i + 1}`));
     const opening = text(body?.opening, MAX_TEXT, 'Opening message');
-    const title = optional(body?.title, 100, 'Title');
+    const title = optional(body?.title, MAX_TITLE, 'Title');
     const turnLimit = Number(body?.turnLimit ?? deps.limits.defaultTurnLimit);
+    const anonymous = flag(body?.anonymous, true, '"anonymous"');
     const id = newId();
     const b = BoardRoom.create(
       id,
-      { title, settings: { turnLimit, announceLabels: body?.announceLabels !== false }, agents, notVisible: NOT_VISIBLE },
+      { title, settings: { turnLimit, announceLabels: body?.announceLabels !== false, anonymous }, agents, notVisible: NOT_VISIBLE },
       hooksFor(id, new JsonlLog(join(deps.runsDir, `${id}.jsonl`))),
     );
+    b.number = numbers.of(id);
     rooms.set(id, b);
     if (opening.trim()) b.post('you', opening);
     broadcast(b);
@@ -241,21 +278,27 @@ export function createBoard(deps: BoardDeps) {
     return value;
   }
 
+  /** Which program and session a request from src/mcp.ts comes from. Connections checks the ids. */
+  function callerOf(body: any): Caller {
+    return { app: appOf(body?.as), connection: body?.connection, client: text(body?.client, 100, 'client'), session: body?.session };
+  }
+
   /** Runs one board tool for an app's MCP program. A wait ends when the program goes away. */
   async function callTool(name: string, body: any, res: ServerResponse): Promise<unknown> {
-    const app = appOf(body?.as);
-    const connection = optional(body?.connection, 64, 'connection');
-    const room = typeof body?.args?.room === 'string' ? body.args.room.slice(0, 100) : undefined;
+    const caller = callerOf(body);
+    // The log names a room by its long id, whatever the agent called it.
+    const asked = body?.args?.room;
+    const room = [...rooms.values(), ...archives.values()].find((r) => isRoom(r, asked))?.id ?? (asked === undefined ? undefined : String(asked).slice(0, 100));
     // A long wait arrives as many short ones; only the first is a call by the agent.
-    if (body?.continued !== true) connections.called(app, name, room, connection);
+    if (body?.continued !== true) connections.called(caller, name, room);
     const gone = new AbortController();
     inProgress.add(gone);
     res.on('close', () => gone.abort());
     const waits = name === 'wait_for_messages';
-    if (waits) connections.waiting(connection, room);
+    const waitEnded = waits ? connections.listening(caller) : undefined;
     let held = true;
     try {
-      const result = await runTool({ name, app, args: body?.args, connection, signal: gone.signal, holdMs: Number(body?.holdMs ?? 0) || 0 }, tools);
+      const result = await runTool({ name, app: caller.app, args: body?.args, link: linkOf(caller), connection: caller.connection, signal: gone.signal, holdMs: Number(body?.holdMs ?? 0) || 0 }, tools);
       held = result.status === 'waiting';
       return result;
     } catch (err) {
@@ -263,7 +306,7 @@ export function createBoard(deps: BoardDeps) {
       throw err;
     } finally {
       inProgress.delete(gone);
-      if (waits) connections.waitEnded(connection, held && !gone.signal.aborted);
+      waitEnded?.(held && !gone.signal.aborted);
       if (name !== 'list_rooms') broadcastConnections(); // it may have joined a room
     }
   }
@@ -345,6 +388,8 @@ export function createBoard(deps: BoardDeps) {
     if (req.method === 'GET' && path === '/api/events') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       res.write('retry: 2000\n\n');
+      // Sent first, so a page knows the sessions from the start and after a dropped connection.
+      res.write(`data: ${JSON.stringify({ type: 'connections', apps: appStates() })}\n\n`);
       clients.add(res);
       req.on('close', () => clients.delete(res));
       return;
@@ -375,7 +420,7 @@ export function createBoard(deps: BoardDeps) {
     if (req.method === 'POST' && (path === '/api/connections/hello' || path === '/api/connections/bye')) {
       const body = await readJson(req);
       if (path.endsWith('/bye')) connections.bye(body?.connection);
-      else connections.hello(body?.connection, appOf(body?.as), text(body?.client, 100, 'client') || 'unknown client');
+      else connections.hello(callerOf(body), body?.sessions);
       json(res, 200, {});
       return;
     }
@@ -413,12 +458,21 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|pause|resume|stop|limit|more|app-limit)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
       switch (action[2]) {
         case 'join': {
+          if (body?.session !== undefined) {
+            const link = text(body.session, 64, 'session');
+            const app = connections.appOf(link);
+            if (!app) throw new HttpError(409, "That session isn't connected any more.");
+            if (b.room.placeOf(app, link)) throw new HttpError(409, 'That session is already in this room.');
+            json(res, 201, joined(b, { app, link }));
+            broadcastConnections();
+            return;
+          }
           const spec: AgentSpec | GuestSpec = body?.agent
             ? { ...agentSpec(body.agent, 'Agent'), id: optional(body.id, 40, 'id'), label: optional(body.label, 60, 'Label'), parent: optional(body.parent, 40, 'Parent') }
             : { who: body?.who, via: body?.via, id: optional(body?.id, 40, 'id'), label: optional(body?.label, 60, 'Label'), parent: optional(body?.parent, 40, 'Parent'), view: body?.view };
@@ -435,6 +489,9 @@ export function createBoard(deps: BoardDeps) {
         case 'read':
           json(res, 200, b.readAs(who(body)));
           return;
+        case 'rename':
+          b.rename(body?.title);
+          break;
         case 'pause':
           b.pause();
           break;

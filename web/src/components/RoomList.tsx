@@ -23,7 +23,8 @@ export function RoomList({ summaries, selected, onSelect }: { summaries: Summary
                 {!s.readOnly && s.needsYou && <span className="badge needs-you">Needs you</span>}
                 {s.readOnly && <span className="badge readonly">read-only</span>}
                 <span className="room-meta">
-                  {s.createdAt ? fmtWhen(s.createdAt) : ''}
+                  Room {s.number}
+                  {s.createdAt ? ` · ${fmtWhen(s.createdAt)}` : ''}
                   {s.readOnly
                     ? ` · older format (${s.format}) · ${s.entryCount} messages`
                     : ` · ${s.participantCount} in room · ${s.entryCount} messages${s.agentCount > 0 ? ` · ${s.turnsUsed}/${s.turnLimit} turns` : ''}${s.restored ? ' · from log' : ''}`}

@@ -43,8 +43,11 @@ const OPENING: Record<'claude' | 'codex', any[]> = {
   ],
 };
 
-function start(app: string, port: number, more: string[] = []) {
-  const child = spawn(process.execPath, [join(PROJECT_ROOT, 'src', 'mcp.ts'), '--as', app, '--port', String(port), ...more], { stdio: 'pipe' });
+/** `session` is what Claude Code would put in the program's environment. Never the one these tests may themselves run in. */
+function start(app: string, port: number, more: string[] = [], session?: string) {
+  const { CLAUDE_CODE_SESSION_ID: _ours, ...env } = process.env;
+  if (session !== undefined) env.CLAUDE_CODE_SESSION_ID = session;
+  const child = spawn(process.execPath, [join(PROJECT_ROOT, 'src', 'mcp.ts'), '--as', app, '--port', String(port), ...more], { stdio: 'pipe', env });
   const out: any[] = [];
   let stderr = '';
   createInterface({ input: child.stdout }).on('line', (l) => out.push(JSON.parse(l))); // anything but JSON on stdout fails here
@@ -100,7 +103,7 @@ for (const app of ['claude', 'codex'] as const) {
 
       const id = (await s.call('POST', '/api/rooms', { title: 'R' })).body.id;
       await s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Hello app' });
-      assert.equal((await m.call('list_rooms').result).data.rooms[0].room, id);
+      assert.equal((await m.call('list_rooms').result).data.rooms[0].room, '1');
       assert.equal((await m.call('read_messages', { room: id }).result).data.messages[0].text, 'Hello app');
       assert.equal((await m.call('post_message', { room: id, text: 'Hello you' }).result).data.posted, 2);
       const wrong = await m.call('post_message', { room: id }).result;
@@ -141,8 +144,9 @@ test('a wait lasts through a geotalk restart', async () => {
   try {
     await m.open();
     const id = (await s.call('POST', '/api/rooms', {})).body.id;
-    const wait = m.call('wait_for_messages', { room: id });
-    await eventually(async () => (await s.call('GET', '/api/connections')).body.apps[1].open[0]?.waitingIn === id, 5_000);
+    await m.call('read_messages', { room: id }).result;
+    const wait = m.call('wait_for_messages');
+    await eventually(async () => (await s.call('GET', '/api/connections')).body.apps[1].open[0]?.sessions[0]?.listening === true, 5_000);
     await s.close();
     s = await startBoard(runs, { port });
     await s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Still there?' });
@@ -160,10 +164,11 @@ test('a wait ends at its longest time, and can be cancelled', async () => {
   try {
     await Promise.all([m.open(), long.open()]);
     const id = (await s.call('POST', '/api/rooms', {})).body.id;
-    assert.equal((await m.call('wait_for_messages', { room: id }).result).data.status, 'nothing_new');
+    for (const x of [m, long]) await x.call('read_messages', { room: id }).result;
+    assert.equal((await m.call('wait_for_messages').result).data.status, 'nothing_new');
 
-    const wait = long.call('wait_for_messages', { room: id });
-    const waiting = async () => (await s.call('GET', '/api/connections')).body.apps[0].open.some((c: any) => c.waitingIn === id);
+    const wait = long.call('wait_for_messages');
+    const waiting = async () => (await s.call('GET', '/api/connections')).body.apps[0].open.some((c: any) => c.sessions.some((x: any) => x.listening));
     await eventually(waiting, 5_000);
     long.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: wait.id, reason: 'stopped' } });
     await eventually(async () => !(await waiting()), 5_000);
@@ -173,6 +178,54 @@ test('a wait ends at its longest time, and can be cancelled', async () => {
   } finally {
     m.child.kill();
     long.child.kill();
+    await s.close();
+  }
+});
+
+test('a session keeps its place: after a geotalk restart, after an app restart, or by asking for it', async () => {
+  const runs = tempRuns();
+  let ahead = 0;
+  const now = () => Date.now() + ahead;
+  let s = await startBoard(runs, { now });
+  const { port } = s;
+  const mine: ReturnType<typeof start>[] = [];
+  const helper = async (app: 'claude' | 'codex', session?: string) => {
+    const m = start(app, port, ['--max-wait', '60'], session);
+    mine.push(m);
+    await m.open();
+    return m;
+  };
+  const SESSION = '0a1b2c3d-1111-4222-8333-444455556666';
+  try {
+    const id = (await s.call('POST', '/api/rooms', {})).body.id;
+    const you = async (m: ReturnType<typeof start>, args: object = {}, meta = {}) => (await m.call('read_messages', { room: id, ...args }, meta).result);
+    const claude = await helper('claude', SESSION);
+    const plain = await helper('claude', 'not/an id');
+    const codex = await helper('codex', SESSION); // Codex doesn't get its session from there
+    const thread = { sessionId: '01998877-aaaa-7bbb-8ccc-ddddeeeeffff', threadId: 'thread-of-a-subagent' };
+    assert.equal((await you(claude)).data.you_are, 'Agent A');
+    assert.equal((await you(plain)).data.you_are, 'Agent B');
+    assert.equal((await you(codex, {}, thread)).data.you_are, 'Agent C');
+    assert.equal((await you(codex)).data.you_are, 'Agent D', 'a call without a session id goes by its connection');
+    assert.equal((await you(await helper('claude', SESSION))).data.you_are, 'Agent A', 'two programs, one session');
+
+    await s.close();
+    s = await startBoard(runs, { port, now });
+    assert.deepEqual([(await you(claude)).data.you_are, (await you(plain)).data.you_are, (await you(codex, {}, thread)).data.you_are], ['Agent A', 'Agent B', 'Agent C'], 'geotalk restarted');
+
+    await Promise.all(mine.map((m) => m.close()));
+    assert.equal((await you(await helper('claude', SESSION))).data.you_are, 'Agent A', 'the app restarted, same session id');
+    assert.equal((await you(await helper('codex'), {}, thread)).data.you_are, 'Agent C');
+    const back = await helper('claude');
+    const early = await you(back, { as: 'Agent B' });
+    assert.deepEqual([early.isError, early.text], [true, "You can't take that place."], 'too soon after the start');
+    ahead = 61_000;
+    await s.call('POST', '/api/connections/hello', { connection: 'keeps-the-clock', as: 'claude' });
+    assert.equal((await you(back, { as: 'Agent B' })).data.you_are, 'Agent B');
+    assert.equal((await you(back)).data.you_are, 'Agent B', 'and it keeps it');
+    assert.equal((await s.call('GET', `/api/rooms/${id}`)).body.participants.length, 5, 'nobody was added');
+  } finally {
+    for (const m of mine) m.child.kill();
     await s.close();
   }
 });

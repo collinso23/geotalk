@@ -24,6 +24,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
   const [title, setTitle] = useState('');
   const [turnLimit, setTurnLimit] = useState(boot.limits.defaultTurnLimit);
   const [announceLabels, setAnnounceLabels] = useState(true);
+  const [anonymous, setAnonymous] = useState(true);
   const [opening, setOpening] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -43,6 +44,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
         agents: rows.map((r) => ({ kind: r.kind, model: r.model.trim(), brief: r.brief })),
         turnLimit,
         announceLabels,
+        anonymous,
         opening,
       });
       onCreated(room);
@@ -115,6 +117,12 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
           <input type="number" min={1} step={1} value={turnLimit} onChange={(e) => setTurnLimit(Number(e.target.value))} />
         </label>
       </div>
+      <label className="check">
+        <input type="checkbox" checked={anonymous} onChange={(e) => setAnonymous(e.target.checked)} />
+        <span>
+          Anonymous <span className="hint">(agents don’t see which app or model anyone is; you do. Can’t be changed later.)</span>
+        </span>
+      </label>
       <label className="check">
         <input type="checkbox" checked={announceLabels} onChange={(e) => setAnnounceLabels(e.target.checked)} />
         <span>

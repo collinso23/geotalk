@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { INSTRUCTIONS, isApp, TOOLS } from './tools.ts';
+import { INSTRUCTIONS, isApp, isSessionId, TOOLS } from './tools.ts';
 
 /** Protocol versions this program can speak, newest first. */
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -36,6 +36,28 @@ if (!isApp(app) || !Number.isInteger(port) || port < 1 || port > 65535 || !(maxW
 }
 
 const connection = randomUUID();
+
+/**
+ * The app's own id for the session that is calling, so it keeps its place in a
+ * room when the app restarts. Claude Code gives it to the programs it starts;
+ * one program serves one session. Codex puts it in each call (seen in the
+ * source of 0.178 and 0.180); subagents carry their main session's id.
+ */
+function sessionOf(meta: any): string | undefined {
+  const id = app === 'claude' ? process.env.CLAUDE_CODE_SESSION_ID : meta?.sessionId;
+  return isSessionId(id) ? id : undefined;
+}
+
+/** The sessions this program has served, newest last, so a restarted server knows they are there. */
+const sessions = new Set<string>();
+const MAX_SESSIONS = 50;
+function remember(session: string | undefined): void {
+  if (!session) return;
+  sessions.delete(session);
+  sessions.add(session);
+  if (sessions.size > MAX_SESSIONS) sessions.delete([...sessions][0]);
+}
+if (app === 'claude') remember(sessionOf(undefined));
 const NOT_RUNNING = `Geotalk isn't running. Ask the user to start it: run "npm start" in ${join(import.meta.dirname, '..')}`;
 
 type Id = string | number;
@@ -76,7 +98,7 @@ let greeting: NodeJS.Timeout | undefined;
 
 /** Tells the server this session is there, so the Connections page can show it. Never disturbs the session. */
 async function hello(): Promise<void> {
-  await post('/api/connections/hello', { connection, as: app, client }, undefined, 5_000).catch(() => {});
+  await post('/api/connections/hello', { connection, as: app, client, sessions: [...sessions] }, undefined, 5_000).catch(() => {});
 }
 
 const pause = (ms: number, signal: AbortSignal) =>
@@ -86,9 +108,11 @@ const pause = (ms: number, signal: AbortSignal) =>
   });
 
 /** One tool call. A wait is asked for again and again until something arrives or the longest wait is over. */
-async function callTool(name: string, args: unknown, signal: AbortSignal): Promise<any> {
+async function callTool(name: string, args: unknown, session: string | undefined, signal: AbortSignal): Promise<any> {
+  remember(session);
+  const call = { as: app, connection, client, session, args };
   const path = `/api/tools/${encodeURIComponent(name)}`;
-  if (name !== 'wait_for_messages') return post(path, { as: app, connection, args }, signal);
+  if (name !== 'wait_for_messages') return post(path, call, signal);
 
   const started = Date.now();
   const end = started + maxWaitMs;
@@ -98,7 +122,7 @@ async function callTool(name: string, args: unknown, signal: AbortSignal): Promi
     const left = end - Date.now();
     if (left <= 0) break;
     try {
-      const result = await post(path, { as: app, connection, args, continued, holdMs: Math.min(left, HOLD_MS) }, signal);
+      const result = await post(path, { ...call, continued, holdMs: Math.min(left, HOLD_MS) }, signal);
       if (result?.status !== 'waiting') return result;
       continued = true;
       awaySince = undefined;
@@ -133,7 +157,7 @@ async function handleCall(id: Id, params: any): Promise<void> {
       ? undefined
       : setInterval(() => send({ method: 'notifications/progress', params: { progressToken: token, progress: ++beat, message: 'Waiting for messages in geotalk' } }), PROGRESS_MS);
   try {
-    const result = await callTool(String(params?.name ?? ''), params?.arguments, control.signal);
+    const result = await callTool(String(params?.name ?? ''), params?.arguments, sessionOf(params?._meta), control.signal);
     if (!control.signal.aborted) send({ id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } });
   } catch (err) {
     // A refusal is a result the agent should read, not a protocol error. A cancelled call gets no answer.

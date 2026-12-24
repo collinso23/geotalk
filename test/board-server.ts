@@ -16,11 +16,12 @@ const AGENTS: AgentInfo[] = [
 ];
 
 /** `port` 0 picks a free one. */
-export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean } = {}) {
+export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number } = {}) {
   const board = createBoard({
     runsDir,
     installer: options.installer,
     testBoard: options.testBoard,
+    now: options.now,
     pageDir: join(runsDir, 'no-page-here'),
     agentInfo: AGENTS,
     limits: { defaultTurnLimit: 4 },
