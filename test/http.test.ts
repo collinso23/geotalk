@@ -3,52 +3,13 @@
 
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdtempSync } from 'node:fs';
-import { createServer, request } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { EchoAgent } from '../src/agents.ts';
-import type { AgentInfo } from '../src/config.ts';
 import { PROJECT_ROOT } from '../src/config.ts';
-import { createBoard } from '../src/http.ts';
-
-const AGENTS: AgentInfo[] = [
-  { kind: 'claude', label: 'Claude Code', path: null, version: null, available: false, models: [] },
-  { kind: 'codex', label: 'Codex', path: null, version: null, available: false, models: [] },
-  { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true, models: [] },
-];
-
-async function startBoard(runsDir: string) {
-  const board = createBoard({
-    runsDir,
-    pageDir: join(runsDir, 'no-page-here'),
-    agentInfo: AGENTS,
-    limits: { defaultTurnLimit: 4 },
-    talkOnlyArgs: { claude: [], codex: [], echo: [] },
-    makeAgent: () => new EchoAgent(0),
-    describeAgent: (roomId, pid) => ({ workDir: join(runsDir, 'work', roomId, pid) }),
-  });
-  board.loadSaved();
-  const server = createServer(board.handler);
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  const port = (server.address() as AddressInfo).port;
-  board.setPort(port);
-  const base = `http://127.0.0.1:${port}`;
-  const call = async (method: 'GET' | 'POST', path: string, body?: unknown) => {
-    const res = await fetch(base + path, {
-      method,
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    return { status: res.status, body: (await res.json()) as any };
-  };
-  const close = async () => {
-    board.shutdown();
-    await new Promise((r) => server.close(r));
-  };
-  return { board, port, call, close };
-}
+import { Installer, type RunResult } from '../src/install.ts';
+import { startBoard } from './board-server.ts';
 
 /** A raw request, for headers fetch won't let us set. */
 function raw(port: number, headers: Record<string, string>, method = 'GET', path = '/api/state', body = ''): Promise<number> {
@@ -157,6 +118,8 @@ test('requests for another host, or from another site, are refused', async () =>
     assert.equal(await raw(s.port, { ...json, Origin: 'http://evil.example' }, 'POST', '/api/rooms', '{}'), 403);
     assert.equal(await raw(s.port, { Host: `127.0.0.1:${s.port}`, 'Content-Type': 'text/plain' }, 'POST', '/api/rooms', '{}'), 415);
     assert.equal(await raw(s.port, { Host: `127.0.0.1:${s.port}` }, 'GET', '/'), 503, 'page not built: a notice, not an error');
+    const policy = (await fetch(`http://127.0.0.1:${s.port}/`)).headers.get('content-security-policy') ?? '';
+    for (const rule of ["script-src 'self'", "connect-src 'self'", "frame-ancestors 'none'"]) assert.ok(policy.includes(rule), rule);
   } finally {
     await s.close();
   }
@@ -232,5 +195,84 @@ test('the "more" route runs N more turns from where the room is', async () => {
     assert.equal((await s.call('POST', `/api/rooms/${id}/more`, {})).status, 400);
   } finally {
     await s.close();
+  }
+});
+
+// ---- board tools and connections ---------------------------------------------------
+
+test('the tool routes keep the Host and Origin checks', async () => {
+  const s = await startBoard(tempRuns());
+  try {
+    const good = { Host: `127.0.0.1:${s.port}`, 'Content-Type': 'application/json' };
+    const body = JSON.stringify({ as: 'codex', args: {}, on: false, scope: 'user', connection: 'conn-12345' });
+    for (const path of ['/api/tools/list_rooms', '/api/connections/hello', '/api/connections/bye', '/api/connections/codex/access', '/api/connections/codex/preview', '/api/connections/codex/connect', '/api/connections/codex/disconnect']) {
+      assert.equal(await raw(s.port, { ...good, Host: 'evil.example' }, 'POST', path, body), 403, `${path} other host`);
+      assert.equal(await raw(s.port, { ...good, Origin: 'https://evil.example' }, 'POST', path, body), 403, `${path} other site`);
+      assert.notEqual(await raw(s.port, { Host: good.Host, 'Content-Type': 'text/plain' }, 'POST', path, body), 200, `${path} not JSON`);
+    }
+    assert.equal(await raw(s.port, { Host: 'evil.example' }, 'GET', '/api/connections'), 403);
+    assert.deepEqual((await s.call('GET', '/api/connections')).body.apps.map((a: any) => [a.app, a.on, a.open.length]), [['claude', true, 0], ['codex', true, 0]]);
+  } finally {
+    await s.close();
+  }
+});
+
+test('tools over the route: joining, the switch, and the log, across a restart', async () => {
+  const runs = tempRuns();
+  let s = await startBoard(runs);
+  try {
+    const id = (await s.call('POST', '/api/rooms', { title: 'Tools' })).body.id;
+    await s.call('POST', '/api/connections/hello', { connection: 'conn-12345', as: 'codex', client: 'Codex 0.180' });
+    const tool = (name: string, args: unknown, as = 'codex') => s.call('POST', `/api/tools/${name}`, { as, connection: 'conn-12345', args });
+    assert.equal((await tool('post_message', { room: id, text: 'Hi' })).body.you_are, 'Codex app');
+    assert.equal((await tool('post_message', { room: id, text: 'Hi' }, 'you')).status, 400, 'the tools never act as you');
+    assert.equal((await tool('post_message', { room: id })).status, 400);
+    assert.equal((await tool('read_messages', { room: 'nope' })).status, 404);
+    const app = async () => (await s.call('GET', '/api/connections')).body.apps.find((a: any) => a.app === 'codex');
+    assert.deepEqual([(await app()).rooms, (await app()).open[0].client], [[{ id, title: 'Tools' }], 'Codex 0.180']);
+
+    assert.equal((await s.call('POST', '/api/connections/codex/access', { on: 'no' })).status, 400);
+    await s.call('POST', '/api/connections/codex/access', { on: false });
+    const refused = await tool('list_rooms', {});
+    assert.equal(refused.status, 409);
+    assert.match(refused.body.error, /switched geotalk off for the Codex app/);
+
+    assert.equal((await s.call('POST', `/api/rooms/${id}/app-limit`, { limit: 5 })).body.settings.appPostLimit, 5);
+    await s.close();
+    s = await startBoard(runs);
+    assert.equal((await app()).on, false, 'the switch survives a restart');
+    assert.deepEqual((await s.call('GET', '/api/rooms')).body.map((r: any) => r.id), [id], 'the connections log is not taken for a room');
+    assert.equal((await s.call('GET', `/api/rooms/${id}`)).body.settings.appPostLimit, 5);
+  } finally {
+    await s.close();
+  }
+});
+
+test('Connect over the route: preview changes nothing, and a board without an installer refuses', async () => {
+  const runs = tempRuns();
+  const ran: string[][] = [];
+  const run = async (_exe: string, args: string[]): Promise<RunResult> => (ran.push(args), { code: 1, stdout: '', stderr: 'locked' });
+  const installer = new Installer({ paths: { claude: 'claude', codex: null }, port: 4317, node: 'node', script: 'mcp.ts', claudeFile: join(runs, 'none.json'), codexFile: join(runs, 'none.toml'), run });
+  const s = await startBoard(runs, { installer, testBoard: true }); // Connect works the same on the test board
+  try {
+    const p = await s.call('POST', '/api/connections/claude/preview', { action: 'connect', scope: 'user' });
+    assert.equal((await s.call('GET', '/api/state')).body.testBoard, true);
+    assert.match(p.body.commands[0], /mcp add --scope user geotalk/);
+    assert.deepEqual(ran, []);
+    const failed = await s.call('POST', '/api/connections/claude/connect', { scope: 'user' });
+    assert.deepEqual([failed.status, failed.body.error], [409, 'Claude Code refused the change: locked']);
+    assert.equal((await s.call('POST', '/api/connections/claude/connect', { scope: 'local', folder: 'x' })).status, 400);
+    assert.deepEqual((await s.call('GET', '/api/connections')).body.setup.map((x: any) => [x.app, x.available, x.places.length]), [['claude', true, 0], ['codex', false, 0]]);
+  } finally {
+    await s.close();
+  }
+  const plain = await startBoard(tempRuns());
+  try {
+    for (const action of ['preview', 'connect', 'disconnect']) {
+      assert.equal((await plain.call('POST', `/api/connections/claude/${action}`, { scope: 'user' })).status, 409, action);
+    }
+    assert.deepEqual((await plain.call('GET', '/api/connections')).body.setup, []);
+  } finally {
+    await plain.close();
   }
 });

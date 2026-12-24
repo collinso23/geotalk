@@ -327,10 +327,10 @@ const CODEX_FEATURES_OFF = [
  * `agents.enabled=false` removes the subagent tools (spawn_agent and the rest),
  * which recent models get regardless of the feature switches.
  *
- * What Codex 0.178 still gives the model, because its model catalog decides it:
+ * What Codex 0.178 and 0.180 still give the model, because its model catalog decides it:
  * `exec`, a JavaScript runner in an isolated V8 with no files or network, which
- * can call apply_patch (refused in the read-only sandbox), the clock and
- * ask-the-user tools. It can also list tool servers' resources (list_mcp_resources);
+ * can call apply_patch (refused in the read-only sandbox), the clock and tools
+ * to ask or message the user. It can also list tool servers' resources (list_mcp_resources);
  * with no user config there are none (a real run on 2026-12-17 got
  * {"resources":[]}). To list them without a model call: `codex debug prompt-input`
  * with these -c flags and CODEX_HOME set to an empty folder (that command doesn't

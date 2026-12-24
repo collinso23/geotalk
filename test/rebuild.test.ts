@@ -10,7 +10,7 @@ import type { Usage } from '../src/agents.ts';
 import { BoardRoom, type Hooks } from '../src/board.ts';
 import { JsonlLog, readLog } from '../src/log.ts';
 import { YOU, type LoggedEvent } from '../src/room.ts';
-import { FakeAgent, setup, until, type Recorded } from './helpers.ts';
+import { CODE, FakeAgent, msgs, setup, until, type Recorded } from './helpers.ts';
 
 /** Turns recorded events into log lines as they'd be read back from disk, then restores with fresh fake agents. */
 function restoreFrom(recorded: Recorded[]) {
@@ -23,6 +23,7 @@ function restoreFrom(recorded: Recorded[]) {
   const b = BoardRoom.restore('t1', logged, {
     log: { write: (type, data) => written.push({ type, data }) },
     onChange: () => {},
+    newCode: () => CODE,
     makeAgent: (p, resume) => {
       made.push({ id: p.id, sessionId: resume?.sessionId, ...(resume?.usageTotals ? { usageTotals: resume.usageTotals } : {}) });
       return (agents[p.id] ??= new FakeAgent(`${p.id}2`));
@@ -62,8 +63,8 @@ test('a rebuilt room resumes where it left off, in the same agent sessions', asy
   await r.b.settled();
   assert.equal(r.b.status, 'finished');
   // Already introduced, so no label line; only what's new since each agent's last turn.
-  assert.equal(r.agents.A.inputs[0], '[Agent B]\nB reply 1\n\n[Mediator]\nFollow-up question');
-  assert.equal(r.agents.B.inputs[0], '[Mediator]\nFollow-up question\n\n[Agent A]\nA2 reply 1');
+  assert.equal(r.agents.A.inputs[0], msgs('Agent B', 'B reply 1', 'Mediator', 'Follow-up question'));
+  assert.equal(r.agents.B.inputs[0], msgs('Mediator', 'Follow-up question', 'Agent A', 'A2 reply 1'));
   assert.deepEqual(r.made, [
     { id: 'A', sessionId: 'A-session' },
     { id: 'B', sessionId: 'B-session' },

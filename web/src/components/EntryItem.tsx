@@ -1,4 +1,5 @@
 import { colorOf, fmtNum, fmtTime, labelOf, OBSERVED, quoteArg } from '../format.ts';
+import { countHidden } from '../../../src/text.ts';
 import type { Entry, RoomSnapshot } from '../types.ts';
 
 /** One message. Its text is shown as text, never as HTML. */
@@ -6,6 +7,7 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
   const author = room.participants.find((p) => p.id === e.author);
   const label = labelOf(room, e.author);
   const isReply = e.input !== undefined;
+  const hidden = countHidden(e.text);
   const facts: string[] = [];
   if (e.usage && (e.usage.inputTokens || e.usage.outputTokens)) {
     facts.push(`in ${fmtNum(e.usage.inputTokens)} tokens${e.usage.cachedInputTokens ? ` (${fmtNum(e.usage.cachedInputTokens)} cached)` : ''}`);
@@ -25,10 +27,22 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
             {author.agent.model ? ` (${author.agent.model})` : ''}
           </span>
         )}
+        {e.to && (
+          <span className={e.to.includes('you') ? 'badge needs-you' : 'kind'}>
+            <span className="sr-only">for </span>
+            <span aria-hidden="true">→ </span>
+            {e.to.map((id) => labelOf(room, id)).join(', ')}
+          </span>
+        )}
         {e.visibility === 'private' && <span className="badge private">Private to {label}</span>}
         <span className="badge observed" title={OBSERVED[e.observed]?.long}>
           seen: {OBSERVED[e.observed]?.short ?? e.observed}
         </span>
+        {hidden > 0 && (
+          <span className="badge hidden-chars" title="This message contains characters you can't see but an agent reads. The log has the exact text.">
+            {hidden} hidden character{hidden === 1 ? '' : 's'}
+          </span>
+        )}
         {e.turn !== undefined && <span className="turn">turn {e.turn}</span>}
         <time className="when" dateTime={e.at}>
           {fmtTime(e.at)}

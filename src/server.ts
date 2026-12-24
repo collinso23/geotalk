@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { CLAUDE_TALK_ONLY_ARGS, CODEX_TALK_ONLY_ARGS, ClaudeAgent, CodexAgent, EchoAgent, type Agent, type AgentKind, type AgentResume } from './agents.ts';
 import { CODEX_FROM, describeAgents, loadConfig, PROJECT_ROOT } from './config.ts';
 import { createBoard } from './http.ts';
+import { Installer, runCommand, settingsFiles } from './install.ts';
 import type { Participant } from './room.ts';
 
 const config = loadConfig();
@@ -36,7 +37,18 @@ function makeAgent(roomId: string, p: Participant, resume?: AgentResume): Agent 
   }
 }
 
+const installer = new Installer({
+  paths: Object.fromEntries((['claude', 'codex'] as const).map((k) => [k, agentInfo.find((a) => a.kind === k && a.available)?.path ?? null])) as Record<'claude' | 'codex', string | null>,
+  port: config.port,
+  node: process.execPath,
+  script: join(PROJECT_ROOT, 'src', 'mcp.ts'),
+  ...settingsFiles(),
+  run: runCommand,
+});
+
 const board = createBoard({
+  testBoard: config.testBoard,
+  installer,
   runsDir: config.runsDir,
   pageDir: join(PROJECT_ROOT, 'web', 'dist'),
   agentInfo,
@@ -54,7 +66,7 @@ const server: Server = createServer(board.handler);
 
 server.listen(config.port, '127.0.0.1', () => {
   board.setPort((server.address() as AddressInfo).port);
-  console.log(`GeoTalk board: http://127.0.0.1:${config.port}`);
+  console.log(`GeoTalk ${config.testBoard ? 'test board' : 'board'}: http://127.0.0.1:${config.port}`);
   for (const a of agentInfo.filter((x) => x.kind !== 'echo')) {
     const from = a.from ? `, from ${a.from}` : '';
     console.log(`  ${a.label}: ${a.available ? `${a.version} (${a.path}${from})` : a.path ? `did not run (${a.path}${from})` : 'not found'}`);

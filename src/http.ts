@@ -11,10 +11,15 @@ import type { Agent, AgentKind, AgentResume } from './agents.ts';
 import { archiveSummary, readArchive, type ArchivedLog } from './archive.ts';
 import { BoardRoom, type AgentSpec, type GuestSpec, type Hooks } from './board.ts';
 import type { AgentInfo } from './config.ts';
+import { Connections, connectionsLog, type AppConnections } from './connections.ts';
+import type { Installer, Setup, Target } from './install.ts';
 import { JsonlLog, readLog } from './log.ts';
 import { LOG_FORMAT, MAX_TEXT, RoomError, type AgentRecord, type Participant } from './room.ts';
+import { APPS, isApp, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
+  /** This is the test board, not the one to use every day. Only the name on the page differs. */
+  testBoard?: boolean;
   runsDir: string;
   /** The built page (web/dist). */
   pageDir: string;
@@ -25,7 +30,12 @@ export interface BoardDeps {
   makeAgent: (roomId: string, participant: Participant, resume?: AgentResume) => Agent;
   /** Path, version, flags and work folder, recorded in the log when an agent joins. */
   describeAgent: (roomId: string, participantId: string, kind: AgentKind) => Partial<AgentRecord>;
+  /** Connect and Disconnect. Left out, the page can't change the apps' settings. */
+  installer?: Installer;
 }
+
+/** One app on the Connections page: its sessions, your switch, and the rooms it has joined. */
+export type AppState = AppConnections & { rooms: { id: string; title: string }[] };
 
 export class HttpError extends Error {
   readonly status: number;
@@ -47,6 +57,11 @@ const TYPES: Record<string, string> = {
   '.png': 'image/png',
   '.map': 'application/json; charset=utf-8',
 };
+/**
+ * The page shows messages as text, never as HTML. This is a second layer: the
+ * browser runs only geotalk's own files, and no other site may frame the page.
+ */
+const PAGE_POLICY = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const NOT_BUILT = `<!doctype html><meta charset="utf-8"><title>GeoTalk</title>
 <p>The page isn't built yet. In the geotalk folder, run <code>npm install</code>, then <code>npm run build</code>, then reload.</p>`;
 
@@ -93,6 +108,48 @@ export function createBoard(deps: BoardDeps) {
   }, 25_000);
   keepAlive.unref();
 
+  /** Waits in progress (see waitForMessages): told about every room and switch change. */
+  const listeners = new Set<() => void>();
+  const inProgress = new Set<AbortController>();
+  // In a subfolder, so loadSaved doesn't take it for a room.
+  const connections = new Connections({
+    ...connectionsLog(join(deps.runsDir, 'board', 'connections.jsonl')),
+    onChange: () => {
+      broadcastConnections();
+      for (const fn of listeners) fn();
+    },
+  });
+  const expiry = setInterval(() => connections.expire(), 10_000);
+  expiry.unref();
+  const tools: ToolContext = {
+    rooms: () => [...rooms.values()],
+    isArchived: (id) => archives.has(id),
+    checkAccess: (app) => connections.checkAccess(app),
+    onChange: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  };
+
+  function appStates(): AppState[] {
+    return connections.snapshot().map((c) => ({
+      ...c,
+      rooms: [...rooms.values()]
+        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app))
+        .map((b) => ({ id: b.id, title: b.room.title || 'Untitled room' }))
+        .sort((a, b) => b.id.localeCompare(a.id)),
+    }));
+  }
+
+  function send(payload: unknown): void {
+    const line = `data: ${JSON.stringify(payload)}\n\n`;
+    for (const res of clients) res.write(line);
+  }
+
+  function broadcastConnections(): void {
+    if (clients.size > 0) send({ type: 'connections', apps: appStates() });
+  }
+
   function hooksFor(id: string, log: JsonlLog): Hooks {
     return {
       log,
@@ -103,8 +160,8 @@ export function createBoard(deps: BoardDeps) {
   }
 
   function broadcast(b: BoardRoom): void {
-    const payload = `data: ${JSON.stringify({ type: 'room', summary: b.summary(), room: b.snapshot() })}\n\n`;
-    for (const res of clients) res.write(payload);
+    send({ type: 'room', summary: b.summary(), room: b.snapshot() });
+    for (const fn of listeners) fn();
   }
 
   /** Rebuilds every current-format room in the runs folder; older formats are kept read-only. */
@@ -179,6 +236,47 @@ export function createBoard(deps: BoardDeps) {
     throw new HttpError(404, 'No room with that id.');
   }
 
+  function appOf(value: unknown): AppKind {
+    if (!isApp(value)) throw new HttpError(400, `The app must be one of: ${APPS.join(', ')}.`);
+    return value;
+  }
+
+  /** Runs one board tool for an app's MCP program. A wait ends when the program goes away. */
+  async function callTool(name: string, body: any, res: ServerResponse): Promise<unknown> {
+    const app = appOf(body?.as);
+    const connection = optional(body?.connection, 64, 'connection');
+    const room = typeof body?.args?.room === 'string' ? body.args.room.slice(0, 100) : undefined;
+    // A long wait arrives as many short ones; only the first is a call by the agent.
+    if (body?.continued !== true) connections.called(app, name, room, connection);
+    const gone = new AbortController();
+    inProgress.add(gone);
+    res.on('close', () => gone.abort());
+    const waits = name === 'wait_for_messages';
+    if (waits) connections.waiting(connection, room);
+    let held = true;
+    try {
+      const result = await runTool({ name, app, args: body?.args, connection, signal: gone.signal, holdMs: Number(body?.holdMs ?? 0) || 0 }, tools);
+      held = result.status === 'waiting';
+      return result;
+    } catch (err) {
+      held = false;
+      throw err;
+    } finally {
+      inProgress.delete(gone);
+      if (waits) connections.waitEnded(connection, held && !gone.signal.aborted);
+      if (name !== 'list_rooms') broadcastConnections(); // it may have joined a room
+    }
+  }
+
+  async function setups(): Promise<Setup[]> {
+    return deps.installer ? Promise.all(APPS.map((app) => (deps.installer as Installer).status(app))) : [];
+  }
+
+  function installer(): Installer {
+    if (!deps.installer) throw new HttpError(409, "This board can't change the apps' settings.");
+    return deps.installer;
+  }
+
   async function readJson(req: IncomingMessage): Promise<any> {
     if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'Send JSON.');
     const origin = req.headers.origin;
@@ -206,7 +304,7 @@ export function createBoard(deps: BoardDeps) {
     const file = resolve(root, rel);
     if (!file.startsWith(root + sep) || !existsSync(file)) {
       if (rel !== 'index.html') return false;
-      res.writeHead(503, { 'Content-Type': TYPES['.html'], 'Cache-Control': 'no-store' });
+      res.writeHead(503, { 'Content-Type': TYPES['.html'], 'Cache-Control': 'no-store', 'Content-Security-Policy': PAGE_POLICY });
       res.end(NOT_BUILT);
       return true;
     }
@@ -215,6 +313,7 @@ export function createBoard(deps: BoardDeps) {
       'Content-Type': TYPES[extname(file)] ?? 'application/octet-stream',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': PAGE_POLICY,
     });
     res.end(body);
     return true;
@@ -233,6 +332,7 @@ export function createBoard(deps: BoardDeps) {
 
     if (req.method === 'GET' && path === '/api/state') {
       json(res, 200, {
+        testBoard: deps.testBoard === true,
         agents: deps.agentInfo,
         limits: deps.limits,
         runsDir: deps.runsDir,
@@ -260,6 +360,50 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
+    const tool = path.match(/^\/api\/tools\/([a-z_]+)$/);
+    if (req.method === 'POST' && tool) {
+      json(res, 200, await callTool(tool[1], await readJson(req), res));
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/connections') {
+      const setup = await setups(); // this takes a moment, so the live part is read after it
+      json(res, 200, { apps: appStates(), setup });
+      return;
+    }
+
+    if (req.method === 'POST' && (path === '/api/connections/hello' || path === '/api/connections/bye')) {
+      const body = await readJson(req);
+      if (path.endsWith('/bye')) connections.bye(body?.connection);
+      else connections.hello(body?.connection, appOf(body?.as), text(body?.client, 100, 'client') || 'unknown client');
+      json(res, 200, {});
+      return;
+    }
+
+    const forApp = path.match(/^\/api\/connections\/([a-z]+)\/(access|preview|connect|disconnect)$/);
+    if (req.method === 'POST' && forApp) {
+      const body = await readJson(req);
+      const app = appOf(forApp[1]);
+      const target: Target = { scope: body?.scope, folder: optional(body?.folder, 500, 'Folder') };
+      switch (forApp[2]) {
+        case 'access':
+          if (typeof body?.on !== 'boolean') throw new HttpError(400, '"on" must be true or false.');
+          connections.setAccess(app, body.on);
+          json(res, 200, { apps: appStates() });
+          return;
+        case 'preview':
+          json(res, 200, installer().preview(app, body?.action === 'disconnect' ? 'disconnect' : 'connect', target));
+          return;
+        case 'connect':
+        case 'disconnect': {
+          const setup = forApp[2] === 'connect' ? await installer().connect(app, target) : await installer().disconnect(app, target);
+          connections.note(forApp[2] === 'connect' ? 'app.connected' : 'app.disconnected', { app, ...target });
+          json(res, 200, setup);
+          return;
+        }
+      }
+    }
+
     const one = path.match(/^\/api\/rooms\/([\w-]+)$/);
     if (req.method === 'GET' && one) {
       const b = rooms.get(one[1]);
@@ -269,7 +413,7 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|pause|resume|stop|limit|more)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|pause|resume|stop|limit|more|app-limit)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
@@ -282,6 +426,7 @@ export function createBoard(deps: BoardDeps) {
             throw new HttpError(400, 'A view is for participants that connect themselves; agents geotalk runs get the conversation as text.');
           }
           json(res, 201, b.join(spec));
+          broadcastConnections();
           return;
         }
         case 'post':
@@ -305,6 +450,9 @@ export function createBoard(deps: BoardDeps) {
         case 'more':
           b.runMore(Number(body?.turns));
           break;
+        case 'app-limit':
+          b.setAppPostLimit(Number(body?.limit));
+          break;
       }
       json(res, 200, b.snapshot());
       return;
@@ -313,10 +461,19 @@ export function createBoard(deps: BoardDeps) {
     throw new HttpError(404, 'Not found.');
   }
 
+  let stopping = false;
+
   function handler(req: IncomingMessage, res: ServerResponse): void {
+    if (stopping) {
+      // An open connection can still bring requests; answering them would hold up the stop.
+      res.setHeader('Connection', 'close');
+      json(res, 503, { error: 'Geotalk is stopping.' });
+      return;
+    }
     handle(req, res).catch((err) => {
       const status = err instanceof HttpError ? err.status : err instanceof RoomError ? ROOM_STATUS[err.code] : 500;
       if (status === 500) console.error(err);
+      if (res.destroyed) return; // the caller is gone, e.g. a cancelled wait
       if (!res.headersSent) json(res, status, { error: err instanceof Error ? err.message : String(err) });
       else res.end();
     });
@@ -327,6 +484,7 @@ export function createBoard(deps: BoardDeps) {
     loadSaved,
     rooms,
     archives,
+    connections,
     /** Call once listening: requests must name this port in their Host header (and Origin, if any). */
     setPort(port: number): void {
       allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
@@ -334,7 +492,10 @@ export function createBoard(deps: BoardDeps) {
     },
     /** Stops replies in progress, so agent processes don't outlive the server. */
     shutdown(): void {
+      stopping = true;
       clearInterval(keepAlive);
+      clearInterval(expiry);
+      for (const call of inProgress) call.abort(SHUTDOWN);
       for (const b of rooms.values()) if (b.status === 'running' || b.status === 'pausing') b.stop();
       for (const res of clients) res.end();
       clients.clear();

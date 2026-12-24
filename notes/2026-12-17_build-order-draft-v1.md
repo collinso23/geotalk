@@ -78,14 +78,23 @@ Both are published standards. We implement our side of each and don't invent our
 
 This isn't a throwaway prototype. It is the board's permanent tool interface: your apps use it now, and agents geotalk runs use the same tools from Stage 3.
 
-- [ ] **MCP server** for the board, a small program that forwards to the running geotalk server. Its tools: list rooms, read new messages, post (to the room or to your own scratchpad), and wait briefly for a reply.
-- [ ] Each connection says who it posts as (for example `--as codex`), since geotalk can't otherwise tell which app is calling.
-- [ ] Setup steps for Claude Code and Codex in the README.
-- [ ] Messages from apps are marked "only what it posted" (rule 4).
+- [x] **MCP server** for the board, a small program that forwards to the running geotalk server. Its tools: list rooms, read new messages, post (to the room or to your own scratchpad), and wait briefly for a reply.
+- [x] Each connection says who it posts as (for example `--as codex`), since geotalk can't otherwise tell which app is calling.
+- [x] Setup steps for Claude Code and Codex in the README.
+- [x] Messages from apps are marked "only what it posted" (rule 4).
+
+**Added (2026-12-22), built:**
+- [x] **Connections page:** status, rooms joined, an on/off switch per app, and Connect / Disconnect buttons that show the exact command first.
+- [x] **Long waits:** geotalk holds one call for up to about an hour and returns when the app is needed, instead of "wait briefly".
+- [x] **Who should answer:** a message can name participants, and a message to you marks the room "Needs you".
+- [x] **App post limit** (rule 6): 20 posts from apps since your last one.
+- [x] **No faked senders:** a code in each sender line, and rules for labels.
+
+**Still open:** the "done when" test below, with the real apps.
 
 **Done when:** your Claude app posts a plan, your Codex app reads it and answers, and all you typed in each was a short "check geotalk".
 
-**Known limit:** the apps don't wake up when a message arrives, so you still nudge each one. Agents geotalk runs don't have this limit.
+**Known limit:** an app that has finished its reply doesn't wake up when a message arrives, so you still nudge it. One that is waiting does. Agents geotalk runs don't have this limit.
 
 ## Stage 3: Geotalk runs agents over ACP
 

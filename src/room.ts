@@ -5,6 +5,7 @@
 // rebuilds the same state from those lines.
 
 import type { AgentKind, ToolActivity, Usage } from './agents.ts';
+import { foldName, isPlainLine } from './text.ts';
 
 /**
  * The log format this code writes and can continue. A room log's first line
@@ -80,6 +81,10 @@ export interface Entry {
   observed: Observed;
   text: string;
   at: string;
+  /** Who should answer (participant ids). Everyone still sees the entry; absent means it's for everyone. */
+  to?: string[];
+  /** Which connection posted it, for apps connected through the board tools: two sessions of one app share a name. */
+  connection?: string;
   /** Replies from agents geotalk runs: */
   turn?: number;
   input?: string;
@@ -100,6 +105,8 @@ export interface ConversationEntry {
   visibility: Visibility;
   at: string;
   text: string;
+  /** Who should answer, if it names anyone (participant ids). */
+  to?: string[];
 }
 
 /** An entry as a read returns it: the conversation only, or the whole record plus the author's label. */
@@ -133,6 +140,7 @@ export function checkText(text: unknown): string {
   if (typeof text !== 'string') throw new RoomError('invalid', 'The message must be text.');
   const body = text.trim();
   if (!body) throw new RoomError('invalid', 'The message is empty.');
+  if (body.includes('\u0000')) throw new RoomError('invalid', 'The message contains a null character.');
   if (body.length > MAX_TEXT) throw new RoomError('invalid', `The message is too long (max ${MAX_TEXT} characters).`);
   return body;
 }
@@ -145,6 +153,13 @@ function slug(text: string): string {
 export function titleFrom(text: string): string {
   const line = text.trim().split(/\r?\n/)[0] ?? '';
   return line.length > 60 ? `${line.slice(0, 59)}…` : line;
+}
+
+/** The first entries that fit in about `maxChars` characters of text, and always at least one, whole. */
+export function firstChars(entries: Entry[], maxChars = Infinity): Entry[] {
+  let used = 0;
+  const end = entries.findIndex((e, i) => (used += e.text.length) > maxChars && i > 0);
+  return end < 0 ? entries : entries.slice(0, end);
 }
 
 export class Room {
@@ -204,6 +219,21 @@ export class Room {
     return free(base);
   }
 
+  /**
+   * A label names the sender in front of agents and on the page, so it must be
+   * one plain line and must not read like yours or someone else's. Checked on
+   * joining only: a room saved before this rule still loads.
+   */
+  private checkLabel(own: string, full: string, isYou: boolean): void {
+    if (!isPlainLine(own)) throw new RoomError('invalid', 'A label must be one line, without hidden characters.');
+    if (!isYou && [own, full].some((l) => ['mediator', 'you'].includes(foldName(l)))) {
+      throw new RoomError('invalid', `The label "${own}" is reserved for you.`);
+    }
+    if (this.participants.some((p) => foldName(p.label) === foldName(full))) {
+      throw new RoomError('conflict', `Someone in this room is already called "${full}".`);
+    }
+  }
+
   /** Adds a participant. Its read marker starts at 0, so it gets the history on its first read. */
   join(spec: JoinSpec): Participant {
     if (!WHO.includes(spec.who)) throw new RoomError('invalid', `"who" must be one of: ${WHO.join(', ')}.`);
@@ -217,6 +247,7 @@ export class Room {
     const id = this.resolveId({ ...spec, label: own, parent: parent?.id });
     let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent ? `Agent ${id}` : id);
     if (parent) label = `${parent.label} › ${label}`;
+    this.checkLabel(own, label, id === YOU && spec.who === 'you');
     const participant: Participant = { id, who: spec.who, via: spec.via, label, joinedAt: new Date().toISOString() };
     if (parent) participant.parent = parent.id;
     if (spec.agent) participant.agent = spec.agent;
@@ -258,11 +289,48 @@ export class Room {
     return this.entries.slice(from, Math.max(from, upTo)).filter((e) => e.author !== reader && this.canSee(reader, e));
   }
 
+  /** Whether anything `reader` hasn't read yet is waiting for it: an entry from you, for everyone, or naming it. */
+  needs(reader: string): boolean {
+    return this.unread(reader).some((e) => !e.to || e.to.includes(reader) || e.author === YOU);
+  }
+
+  /** Whether an entry since your last post names you as the one to answer. */
+  needsYou(): boolean {
+    const last = this.entries.findLastIndex((e) => e.author === YOU);
+    return this.entries.slice(last + 1).some((e) => e.to?.includes(YOU));
+  }
+
+  /**
+   * Entries from number `from` on that `reader` may see, its own included. Logged
+   * as a read. The marker moves forward if that leaves nothing skipped, never back.
+   */
+  reread(reader: string, from: number, options: { maxChars?: number; connection?: string } = {}): { entries: Entry[]; remaining: number } {
+    this.require(reader);
+    if (!Number.isSafeInteger(from) || from < 1) throw new RoomError('invalid', 'Message numbers start at 1.');
+    const all = this.entries.slice(from - 1).filter((e) => this.canSee(reader, e));
+    const entries = firstChars(all, options.maxChars);
+    const marker = this.readUpTo[reader] ?? 0;
+    const seen = entries.length < all.length ? (entries.at(-1)?.seq ?? 0) : this.entries.length;
+    const to = from <= marker + 1 ? Math.max(marker, seen) : marker;
+    this.readUpTo[reader] = to;
+    this.lastReadAt[reader] = new Date().toISOString();
+    this.log.write('read', {
+      participant: reader,
+      from: marker,
+      to,
+      seqs: entries.map((e) => e.seq),
+      by: 'route',
+      rereadFrom: from,
+      ...(options.connection ? { connection: options.connection } : {}),
+    });
+    return { entries, remaining: all.length - entries.length };
+  }
+
   /**
    * Returns what's new to `reader`, moves its marker to `upTo` (never backwards),
    * and logs the read with the exact entries returned, even when there are none.
    */
-  read(reader: string, options: { by: 'route' | 'turn'; upTo?: number; turn?: number }): Entry[] {
+  read(reader: string, options: { by: 'route' | 'turn'; upTo?: number; turn?: number; connection?: string }): Entry[] {
     this.require(reader);
     const from = this.readUpTo[reader] ?? 0;
     const to = Math.max(from, Math.min(options.upTo ?? this.entries.length, this.entries.length));
@@ -276,6 +344,7 @@ export class Room {
       seqs: entries.map((e) => e.seq),
       by: options.by,
       ...(options.turn !== undefined ? { turn: options.turn } : {}),
+      ...(options.connection ? { connection: options.connection } : {}),
     });
     return entries;
   }
@@ -284,7 +353,7 @@ export class Room {
   asRead(reader: string, entry: Entry): ReadEntry {
     const label = this.labelOf(entry.author);
     if (reader === YOU || this.participant(reader)?.view === 'full') return { ...entry, label };
-    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text };
+    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to ? { to: entry.to } : {}) };
   }
 
   /** Applies one room line from a log. Returns false for lines that aren't room lines (or are malformed). */

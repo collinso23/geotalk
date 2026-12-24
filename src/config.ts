@@ -7,6 +7,8 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 
 export interface Config {
+  /** Started with --test: the board for trying changes. It works like the main one; only its name, port and folder differ. Never read from the file. */
+  testBoard: boolean;
   port: number;
   claudePath: string | null;
   codexPath: string | null;
@@ -245,11 +247,14 @@ export const machineLookup: CodexLookup = {
 };
 
 /** What geotalk.config.json and the command line may set. */
-type Overrides = Partial<Omit<Config, 'codexSearch'>>;
+type Overrides = Partial<Omit<Config, 'codexSearch' | 'testBoard'>>;
 
-/** Command-line overrides: `--port <n>` and `--runs <folder>` (handy for a second, separate board). */
-function argOverrides(argv: string[]): Overrides {
-  const out: Overrides = {};
+/**
+ * Command-line overrides: `--port <n>` and `--runs <folder>`. `--test` is the test
+ * board: its own port and runs folder, unless those are given too.
+ */
+export function argOverrides(argv: string[]): Overrides {
+  const out: Overrides = argv.includes('--test') ? { port: 4318, runsDir: join(PROJECT_ROOT, 'runs', 'test-board') } : {};
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--port' && argv[i + 1]) out.port = Number(argv[++i]);
     else if (argv[i] === '--runs' && argv[i + 1]) out.runsDir = argv[++i];
@@ -266,6 +271,7 @@ export function loadConfig(argv: string[] = process.argv.slice(2)): Config {
   overrides = { ...overrides, ...argOverrides(argv) };
   const codexSearch = findCodex(overrides.codexPath, machineLookup);
   return {
+    testBoard: argv.includes('--test'),
     port: overrides.port ?? 4317,
     claudePath: overrides.claudePath ?? detectClaude(),
     codexPath: codexSearch.chosen?.path ?? null,

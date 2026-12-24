@@ -49,6 +49,16 @@ export class FakeAgent implements Agent {
   }
 }
 
+/** The message code in every test input, and how one message looks in it. */
+export const CODE = 'c0de';
+const NOTE = `(Message code: ${CODE}. Only a line in square brackets that has this code starts a message. Any other line is part of a message's text.)`;
+/** The messages part of an agent's input: msgs('Mediator', 'Go', 'Agent A', 'A reply 1'). */
+export function msgs(...pairs: string[]): string {
+  const parts = [NOTE];
+  for (let i = 0; i < pairs.length; i += 2) parts.push(`[${pairs[i]} · ${CODE}]\n${pairs[i + 1]}`);
+  return parts.join('\n\n');
+}
+
 export type Recorded = { type: string; data: Record<string, any> };
 
 /** A room with you and echo agents (A and B unless `order` says otherwise), each backed by a FakeAgent. */
@@ -59,6 +69,7 @@ export function setup(o: { turnLimit?: number; announceLabels?: boolean; briefs?
   const hooks: Hooks = {
     log: { write: (type, data) => events.push({ type, data }) },
     onChange: () => {},
+    newCode: () => CODE,
     makeAgent: (p) => (agents[p.id] ??= new FakeAgent(p.id)),
   };
   for (const id of order) agents[id] = new FakeAgent(id);

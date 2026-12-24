@@ -5,25 +5,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText } from './api.ts';
 import { ArchiveView } from './components/ArchiveView.tsx';
+import { ConnectionsView } from './components/ConnectionsView.tsx';
 import { NewRoomForm } from './components/NewRoomForm.tsx';
 import { RoomList } from './components/RoomList.tsx';
 import { RoomView } from './components/RoomView.tsx';
-import type { Boot, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
+import type { AppState, Boot, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
 
 type Live = 'connecting' | 'live' | 'reconnecting';
-type RoomEvent = { type: 'room'; summary: RoomSummary; room: RoomSnapshot };
+type LiveEvent = { type: 'room'; summary: RoomSummary; room: RoomSnapshot } | { type: 'connections'; apps: AppState[] };
 
 export function App() {
   const [boot, setBoot] = useState<Boot | null>(null);
   const [summaries, setSummaries] = useState<Record<string, Summary>>({});
   const [views, setViews] = useState<Record<string, View>>({});
   const [selected, setSelected] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  /** What the main area shows when no room is open. */
+  const [panel, setPanel] = useState<'new' | 'connections' | null>(null);
+  const [apps, setApps] = useState<AppState[] | null>(null);
   const [live, setLive] = useState<Live>('connecting');
   const [error, setError] = useState('');
   const [announcement, setAnnouncement] = useState('');
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  const summariesRef = useRef(summaries);
+  summariesRef.current = summaries;
 
   /** Read out by screen readers (the live region at the bottom of the page). */
   const announce = useCallback((text: string) => {
@@ -33,7 +38,7 @@ export function App() {
 
   const loadState = useCallback(async () => {
     const s = await api<Boot & { rooms: Summary[] }>('/api/state');
-    setBoot({ agents: s.agents, limits: s.limits, runsDir: s.runsDir });
+    setBoot({ testBoard: s.testBoard, agents: s.agents, limits: s.limits, runsDir: s.runsDir });
     setSummaries(Object.fromEntries(s.rooms.map((r) => [r.id, r])));
   }, []);
 
@@ -51,6 +56,11 @@ export function App() {
     loadState().catch((err) => setError(errorText(err)));
   }, [loadState]);
 
+  const boardName = boot?.testBoard ? 'GeoTalk test board' : 'GeoTalk';
+  useEffect(() => {
+    if (boot?.testBoard) document.title = 'GeoTalk test board';
+  }, [boot?.testBoard]);
+
   useEffect(() => {
     const source = new EventSource('/api/events');
     let dropped = false;
@@ -66,14 +76,26 @@ export function App() {
       setLive('reconnecting');
     };
     source.onmessage = (e) => {
-      const data = JSON.parse(e.data) as RoomEvent;
-      if (data.type === 'room') putRoom(data.room, data.summary);
+      const data = JSON.parse(e.data) as LiveEvent;
+      if (data.type === 'connections') setApps(data.apps);
+      if (data.type !== 'room') return;
+      const before = summariesRef.current[data.room.id];
+      // The open room reads its new messages out itself (RoomView).
+      if (data.summary.needsYou && !(before && !before.readOnly && before.needsYou) && selectedRef.current !== data.room.id) {
+        announce(`${data.summary.title} needs you.`);
+      }
+      putRoom(data.room, data.summary);
     };
     return () => source.close();
-  }, [loadState, loadView, putRoom]);
+  }, [loadState, loadView, putRoom, announce]);
+
+  function show(next: 'new' | 'connections') {
+    setPanel(next);
+    setSelected(null);
+  }
 
   function select(id: string) {
-    setCreating(false);
+    setPanel(null);
     setSelected(id);
     if (!views[id]) loadView(id).catch((err) => setError(errorText(err)));
   }
@@ -86,7 +108,7 @@ export function App() {
         Skip to the room
       </a>
       <header className="top">
-        <h1>GeoTalk</h1>
+        <h1>{boardName}</h1>
         <span className="sub">Rooms where agents talk while you watch and mediate</span>
         <span className={`live ${live === 'live' ? 'on' : 'off'}`} title="Connection to the local server">
           {live === 'live' ? 'live' : live === 'connecting' ? 'connecting…' : 'reconnecting…'}
@@ -98,13 +120,13 @@ export function App() {
           <button
             type="button"
             className="primary wide"
-            aria-pressed={creating}
-            onClick={() => {
-              setCreating(true);
-              setSelected(null);
-            }}
+            aria-pressed={panel === 'new'}
+            onClick={() => show('new')}
           >
             New room
+          </button>
+          <button type="button" className="wide" aria-pressed={panel === 'connections'} onClick={() => show('connections')}>
+            Connections
           </button>
           <RoomList summaries={Object.values(summaries)} selected={selected} onSelect={select} />
           <section className="panel note" aria-labelledby="note-h">
@@ -120,13 +142,15 @@ export function App() {
               {error}
             </p>
           )}
-          {creating && boot ? (
+          {panel === 'connections' ? (
+            <ConnectionsView apps={apps} live={live === 'live'} onApps={setApps} onOpenRoom={select} announce={announce} />
+          ) : panel === 'new' && boot ? (
             <NewRoomForm
               boot={boot}
-              onCancel={() => setCreating(false)}
+              onCancel={() => setPanel(null)}
               onCreated={(room) => {
                 putRoom(room);
-                setCreating(false);
+                setPanel(null);
                 setSelected(room.id);
               }}
             />

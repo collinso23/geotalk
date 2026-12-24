@@ -20,6 +20,7 @@ export function RoomList({ summaries, selected, onSelect }: { summaries: Summary
               >
                 <span className="room-title">{s.title}</span>
                 {!s.readOnly && s.agentCount > 0 && <span className={`pill small status-${s.status}`}>{s.status}</span>}
+                {!s.readOnly && s.needsYou && <span className="badge needs-you">Needs you</span>}
                 {s.readOnly && <span className="badge readonly">read-only</span>}
                 <span className="room-meta">
                   {s.createdAt ? fmtWhen(s.createdAt) : ''}

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { fmtWhen, labelOf } from '../format.ts';
 import type { Boot, RoomSnapshot } from '../types.ts';
+import { AppLimit } from './AppLimit.tsx';
 import { EntryItem } from './EntryItem.tsx';
 import { Participants } from './Participants.tsx';
 import { PostBox } from './PostBox.tsx';
@@ -16,6 +17,7 @@ interface Props {
 export function RoomView({ room, boot, announce, onUpdate }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const hasAgents = room.participants.some((p) => p.agent);
+  const hasApps = room.participants.some((p) => p.via === 'app');
 
   // Opening a room moves focus to its heading, so keyboard and screen reader users land in it.
   useEffect(() => heading.current?.focus({ preventScroll: true }), [room.id]);
@@ -28,7 +30,7 @@ export function RoomView({ room, boot, announce, onUpdate }: Props) {
       const parts = room.entries
         .slice(prev.count)
         .filter((e) => e.author !== 'you')
-        .map((e) => `New message from ${labelOf(room, e.author)}: ${e.text.slice(0, 300)}`);
+        .map((e) => `New message from ${labelOf(room, e.author)}${e.to?.includes('you') ? ' for you' : ''}: ${e.text.slice(0, 300)}`);
       if (hasAgents && prev.status !== room.status) parts.push(`Room ${room.status}.`);
       if (parts.length > 0) announce(parts.join(' '));
     }
@@ -56,6 +58,7 @@ export function RoomView({ room, boot, announce, onUpdate }: Props) {
           {room.title}
         </h2>
         {hasAgents ? <TurnControls key={room.id} room={room} onUpdate={onUpdate} /> : <p className="reason">{room.statusReason}</p>}
+        {hasApps && <AppLimit key={`apps ${room.id}`} room={room} hasAgents={hasAgents} onUpdate={onUpdate} />}
         <p className="hint">
           Log: {boot.runsDir}\{room.id}.jsonl · created {fmtWhen(room.createdAt)}
           {room.restored ? ' · rebuilt from its log after a server restart' : ''}

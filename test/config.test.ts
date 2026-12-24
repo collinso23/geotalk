@@ -2,8 +2,9 @@
 // fake lookup never touches the disk, PowerShell or a real CLI.
 
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { compareVersions, findCodex, parseCodexModels, type CodexLookup } from '../src/config.ts';
+import { argOverrides, compareVersions, findCodex, parseCodexModels, PROJECT_ROOT, type CodexLookup } from '../src/config.ts';
 
 const STORE = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5555.0_x64__fake\\app\\resources\\codex.exe';
 const OLD_A = 'C:\\Users\\you\\AppData\\Local\\OpenAI\\Codex\\bin\\aaaa\\codex.exe';
@@ -115,6 +116,12 @@ test('versions compare number by number, and a release comes after its pre-relea
   }
   assert.equal(compareVersions('codex-cli 0.178.0-alpha.5', 'codex 0.178.0-alpha.5'), 0);
   assert.equal(compareVersions(null, null), 0);
+});
+
+test('--test has its own port and runs folder, which --port and --runs still override', () => {
+  assert.deepEqual(argOverrides([]), {});
+  assert.deepEqual(argOverrides(['--test']), { port: 4318, runsDir: join(PROJECT_ROOT, 'runs', 'test-board') });
+  assert.deepEqual(argOverrides(['--port', '5000', '--runs', 'elsewhere', '--test']), { port: 5000, runsDir: 'elsewhere' });
 });
 
 test("Codex's model list keeps the models its picker shows, in its order, by exact name", () => {
