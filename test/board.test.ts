@@ -354,7 +354,7 @@ test('removing an agent cuts off its reply and passes the turn on; let back in, 
   await until(() => agents.C?.waiting === true);
   assert.ok(events.includes('turn.aborted'));
   assert.deepEqual([b.status, b.turnsUsed, b.agentIds()], ['running', 1, ['A', 'C']]);
-  assert.deepEqual(b.room.entries.map((e) => e.author), [YOU, 'A']);
+  assert.deepEqual(b.room.entries.map((e) => [e.author, e.notice === true]), [[YOU, false], ['A', false], [YOU, true]]);
   agents.C.finish();
   await until(() => agents.A.waiting);
   agents.A.finish();
@@ -368,6 +368,7 @@ test('removing an agent cuts off its reply and passes the turn on; let back in, 
   await until(() => agents.B.waiting);
   assert.equal(agents.B.inputs.length, turns + 1);
   assert.match(agents.B.inputs.at(-1) ?? '', /Go[^]*A reply 1[^]*C reply 1/, 'it gets everything it missed');
+  assert.match(agents.B.inputs.at(-1) ?? '', /\[Mediator · c0de\]\nThe Mediator let Agent B back into this room\./, 'and that it is back');
   b.stop();
   await b.settled();
 });

@@ -118,12 +118,15 @@ async function callTool(name: string, args: unknown, session: string | undefined
   const end = started + maxWaitMs;
   let continued = false;
   let awaySince: number | undefined;
+  /** How the session's rooms stood at the last answer. */
+  let rooms: unknown;
   while (!signal.aborted) {
     const left = end - Date.now();
     if (left <= 0) break;
     try {
       const result = await post(path, { ...call, continued, holdMs: Math.min(left, HOLD_MS) }, signal);
       if (result?.status !== 'waiting') return result;
+      rooms = result.rooms ?? rooms;
       continued = true;
       awaySince = undefined;
       await pause(50, signal);
@@ -138,7 +141,7 @@ async function callTool(name: string, args: unknown, session: string | undefined
       if (!signal.aborted) await hello(); // so a restarted server knows this session
     }
   }
-  return { status: 'nothing_new', messages: [], note: 'Nobody has written anything for you yet. Wait again if the discussion should go on, or finish and tell your user.' };
+  return { status: 'nothing_new', messages: [], ...(rooms ? { rooms } : {}), note: 'Nobody has written anything for you yet. Wait again if the discussion should go on, or finish and tell your user.' };
 }
 
 // ---- MCP ----------------------------------------------------------------------

@@ -200,7 +200,7 @@ export function App() {
             view.readOnly ? (
               <ArchiveView log={view} runsDir={boot.runsDir} />
             ) : (
-              <RoomView room={view} announce={announce} onUpdate={putRoom} />
+              <RoomView room={view} apps={apps ?? []} announce={announce} onUpdate={putRoom} />
             )
           ) : (
             <div className="empty">{selected ? 'Loading…' : 'Create a room, or pick one from the list.'}</div>

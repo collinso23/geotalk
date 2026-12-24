@@ -213,6 +213,12 @@ export class Connections {
     return { listening, ...(last === undefined ? {} : { idleMs: Math.max(0, this.now() - last) }) };
   }
 
+  /** When a session last used geotalk, also one that is closed now. Null if never. */
+  lastUsedAt(link: string): string | null {
+    const last = this.lastUsed.get(link);
+    return last === undefined ? null : new Date(last).toISOString();
+  }
+
   /** Whether some open connection serves this session. */
   isConnected(app: AppKind, link: string | undefined): boolean {
     return link !== undefined && [...this.open.values()].some((c) => c.app === app && (c.id === link || c.sessions.some((s) => s.link === link)));

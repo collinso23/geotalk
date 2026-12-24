@@ -11,7 +11,7 @@ import type { Agent, AgentKind, AgentResume } from './agents.ts';
 import { archiveSummary, readArchive, type ArchivedLog } from './archive.ts';
 import { BoardRoom, type AgentSpec, type GuestSpec, type Hooks } from './board.ts';
 import type { AgentInfo } from './config.ts';
-import { Connections, connectionsLog, linkOf, type AppConnections, type Caller, type Connection, type Session } from './connections.ts';
+import { Connections, connectionsLog, linkOf, type AppConnections, type Caller } from './connections.ts';
 import type { Installer, Setup, Target } from './install.ts';
 import { JsonlLog, readLog } from './log.ts';
 import { RoomNumbers } from './numbers.ts';
@@ -38,13 +38,20 @@ export interface BoardDeps {
 }
 
 /** One app on the Connections page: its sessions, your switch, and the rooms it has joined. */
-export type AppState = Omit<AppConnections, 'open'> & {
-  open: (Omit<Connection, 'sessions'> & { sessions: SessionView[] })[];
+export type AppState = AppConnections & {
+  sessions: KnownSession[];
   rooms: { id: string; number: number | null; title: string }[];
 };
 
-/** A session, with its name in the room it was last active in, so you can tell which one it is. */
-export type SessionView = Session & { place: { number: number | null; label: string } | null };
+/** A session that is open or has a place in some room, with all its places, so you can tell which one it is. */
+export interface KnownSession {
+  link: string;
+  connected: boolean;
+  listening: boolean;
+  lastUsedAt: string | null;
+  /** Its names, the room it was last active in first. */
+  places: { id: string; number: number | null; label: string }[];
+}
 
 export class HttpError extends Error {
   readonly status: number;
@@ -151,21 +158,32 @@ export function createBoard(deps: BoardDeps) {
     },
   };
 
-  function latestPlace(app: AppKind, link: string): SessionView['place'] {
-    let latest: { at: string; place: SessionView['place'] } = { at: '', place: null };
-    for (const { room, number } of rooms.values()) {
+  function placesOf(app: AppKind, link: string): KnownSession['places'] {
+    const found = [...rooms.values()].flatMap(({ id, room, number }) => {
       const p = room.placeOf(app, link);
-      if (!p || p.removed) continue;
+      if (!p || p.removed) return [];
       const at = [p.joinedAt, room.lastReadAt[p.id] ?? '', room.entries.findLast((e) => e.author === p.id)?.at ?? ''].sort()[2];
-      if (at > latest.at) latest = { at, place: { number, label: p.label } };
-    }
-    return latest.place;
+      return [{ at, place: { id, number, label: p.label } }];
+    });
+    return found.sort((a, b) => b.at.localeCompare(a.at)).map((f) => f.place);
+  }
+
+  function knownSessions({ app, open }: AppConnections): KnownSession[] {
+    const placed = [...rooms.values()].flatMap((b) => b.room.participants.filter((p) => p.via === 'app' && p.who === app).map((p) => p.link));
+    const links = new Set([...open.flatMap((c) => c.sessions.map((s) => s.link)), ...placed.filter((l) => l !== undefined)]);
+    return [...links].map((link) => ({
+      link,
+      connected: connections.isConnected(app, link),
+      listening: connections.activity(app, link).listening,
+      lastUsedAt: connections.lastUsedAt(link),
+      places: placesOf(app, link),
+    }));
   }
 
   function appStates(): AppState[] {
     return connections.snapshot().map((c) => ({
       ...c,
-      open: c.open.map((o) => ({ ...o, sessions: o.sessions.map((s) => ({ ...s, place: latestPlace(c.app, s.link) })) })),
+      sessions: knownSessions(c),
       rooms: [...rooms.values()]
         .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app && !p.removed))
         .map((b) => ({ id: b.id, number: b.number, title: b.room.title || 'Untitled room' }))
@@ -488,7 +506,7 @@ export function createBoard(deps: BoardDeps) {
           return;
         }
         case 'post':
-          json(res, 201, b.post(who(body), body?.text, body?.visibility ?? 'room'));
+          json(res, 201, b.post(who(body), body?.text, body?.visibility ?? 'room', { to: body?.to }));
           return;
         case 'read':
           json(res, 200, b.readAs(who(body)));

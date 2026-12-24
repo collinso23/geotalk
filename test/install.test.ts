@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { Installer, settingsFiles, withTimeout, type RunResult } from '../src/install.ts';
+import { Installer, mayConnect, settingsFiles, withTimeout, type RunResult } from '../src/install.ts';
 
 const NODE = resolve('/tools/node.exe');
 const SCRIPT = resolve('/geo talk/src/mcp.ts');
@@ -135,6 +135,12 @@ test('failures are reported, and a half-made Codex entry is taken back', async (
   assert.deepEqual(bad.calls, [], 'an unreadable settings file is left alone');
   const none = new Installer({ paths: { claude: null, codex: null }, port: 1, node: NODE, script: SCRIPT, claudeFile: bad.claudeFile, codexFile: bad.codexFile, run: async () => OK });
   await assert.rejects(none.connect('codex', { scope: 'user' }), /Codex was not found/);
+});
+
+test("the test board may change the apps' settings only when both point to other folders", () => {
+  assert.equal(mayConnect(false, {}), true, 'the main board always may');
+  for (const env of [{}, { CLAUDE_CONFIG_DIR: 'C:/c' }, { CODEX_HOME: 'C:/x' }, { CLAUDE_CONFIG_DIR: '', CODEX_HOME: 'C:/x' }]) assert.equal(mayConnect(true, env), false, JSON.stringify(env));
+  assert.equal(mayConnect(true, { CLAUDE_CONFIG_DIR: 'C:/c', CODEX_HOME: 'C:/x' }), true);
 });
 
 test('settings files follow the variables the apps themselves use', () => {

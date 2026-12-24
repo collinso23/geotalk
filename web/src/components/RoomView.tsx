@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { labelOf } from '../format.ts';
-import type { RoomSnapshot } from '../types.ts';
+import type { AppState, RoomSnapshot } from '../types.ts';
 import { EntryItem } from './EntryItem.tsx';
 import { PostBox } from './PostBox.tsx';
 
 interface Props {
   room: RoomSnapshot;
+  apps: AppState[];
   announce: (text: string) => void;
   onUpdate: (room: RoomSnapshot) => void;
 }
@@ -17,7 +18,7 @@ function scrollerOf(root: HTMLElement | null): HTMLElement {
 }
 
 /** The open room's dialogue. Its participants and options have panels of their own. */
-export function RoomView({ room, announce, onUpdate }: Props) {
+export function RoomView({ room, apps, announce, onUpdate }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const hasAgents = room.participants.some((p) => p.agent);
   const hasApps = room.participants.some((p) => p.via === 'app');
@@ -97,7 +98,7 @@ export function RoomView({ room, announce, onUpdate }: Props) {
         </div>
       )}
 
-      <PostBox room={room} onUpdate={onUpdate} />
+      <PostBox room={room} apps={apps} onUpdate={onUpdate} />
     </div>
   );
 }

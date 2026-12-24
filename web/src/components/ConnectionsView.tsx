@@ -36,7 +36,9 @@ export function ConnectionsView({ apps, live, onApps, onOpenRoom, announce }: Pr
   return (
     <div className="connections">
       <p className="hint">
-        Connect an app once, and its sessions can read and post in your rooms. A session starts using geotalk when you bring it up there, for example “check geotalk”.
+        {setups?.length === 0
+          ? 'This is not your main board, so apps can’t be connected here: that would move them away from it. Connect them on the main board.'
+          : 'Connect an app once, and its sessions can read and post in your rooms. A session starts using geotalk when you bring it up there, for example “check geotalk”.'}
       </p>
       {error && (
         <p className="error" role="alert">
@@ -157,30 +159,34 @@ function AppPanel({ state, setup, onApps, onSetup, onOpenRoom, announce }: Panel
       </label>
 
       <dl>
-        <dt>Setup</dt>
-        <dd>
-          {setup?.error ? (
-            <span className="error">{setup.error}</span>
-          ) : places.length === 0 ? (
-            setup?.available ? 'Not connected' : `${name} was not found on this computer`
-          ) : (
-            <ul>
-              {places.map((p) => (
-                <li key={`${p.scope} ${p.folder ?? ''}`}>
-                  {p.state === 'ready' ? 'Connected' : 'Needs reconnecting: its entry starts a different geotalk,'} {where(p)}{' '}
-                  {p.state === 'different' && (
-                    <button type="button" className="setup" disabled={busy} onClick={() => ask('connect', { scope: p.scope, folder: p.folder })}>
-                      Reconnect<span className="sr-only"> {name} {where(p)}</span>
-                    </button>
-                  )}{' '}
-                  <button type="button" className="setup" disabled={busy} onClick={() => ask('disconnect', { scope: p.scope, folder: p.folder })}>
-                    Disconnect<span className="sr-only"> {name} {where(p)}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </dd>
+        {setup && (
+          <>
+            <dt>Setup</dt>
+            <dd>
+              {setup.error ? (
+                <span className="error">{setup.error}</span>
+              ) : places.length === 0 ? (
+                setup.available ? 'Not connected' : `${name} was not found on this computer`
+              ) : (
+                <ul>
+                  {places.map((p) => (
+                    <li key={`${p.scope} ${p.folder ?? ''}`}>
+                      {p.state === 'ready' ? 'Connected' : 'Needs reconnecting: its entry starts a different geotalk,'} {where(p)}{' '}
+                      {p.state === 'different' && (
+                        <button type="button" className="setup" disabled={busy} onClick={() => ask('connect', { scope: p.scope, folder: p.folder })}>
+                          Reconnect<span className="sr-only"> {name} {where(p)}</span>
+                        </button>
+                      )}{' '}
+                      <button type="button" className="setup" disabled={busy} onClick={() => ask('disconnect', { scope: p.scope, folder: p.folder })}>
+                        Disconnect<span className="sr-only"> {name} {where(p)}</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </dd>
+          </>
+        )}
         <dt>Open sessions</dt>
         <dd>
           {state.open.length === 0 ? (

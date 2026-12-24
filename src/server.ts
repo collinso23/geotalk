@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { CLAUDE_TALK_ONLY_ARGS, CODEX_TALK_ONLY_ARGS, ClaudeAgent, CodexAgent, EchoAgent, type Agent, type AgentKind, type AgentResume } from './agents.ts';
 import { CODEX_FROM, describeAgents, loadConfig, PROJECT_ROOT } from './config.ts';
 import { createBoard } from './http.ts';
-import { Installer, runCommand, settingsFiles } from './install.ts';
+import { Installer, mayConnect, runCommand, settingsFiles } from './install.ts';
 import type { Participant } from './room.ts';
 
 const config = loadConfig();
@@ -48,7 +48,7 @@ const installer = new Installer({
 
 const board = createBoard({
   testBoard: config.testBoard,
-  installer,
+  installer: mayConnect(config.testBoard) ? installer : undefined,
   runsDir: config.runsDir,
   pageDir: join(PROJECT_ROOT, 'web', 'dist'),
   agentInfo,

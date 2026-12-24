@@ -165,7 +165,9 @@ test('a wait ends at its longest time, and can be cancelled', async () => {
     await Promise.all([m.open(), long.open()]);
     const id = (await s.call('POST', '/api/rooms', {})).body.id;
     for (const x of [m, long]) await x.call('read_messages', { room: id }).result;
-    assert.equal((await m.call('wait_for_messages').result).data.status, 'nothing_new');
+    const nothing = (await m.call('wait_for_messages').result).data;
+    assert.equal(nothing.status, 'nothing_new');
+    assert.deepEqual(nothing.rooms, [{ room: '1', you_are: 'Agent A', app_posts_left: 20, participants: [{ name: 'Agent B', status: 'busy' }] }]);
 
     const wait = long.call('wait_for_messages');
     const waiting = async () => (await s.call('GET', '/api/connections')).body.apps[0].open.some((c: any) => c.sessions.some((x: any) => x.listening));

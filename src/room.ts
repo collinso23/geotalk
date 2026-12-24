@@ -39,6 +39,9 @@ export type Observed = 'stream' | 'reply' | 'post';
  */
 export type View = 'conversation' | 'full';
 
+/** What happened to a participant's place since its last read, if its session should hear it once. */
+export type PlaceNews = 'returned' | 'taken';
+
 export const WHO: readonly Who[] = ['claude', 'codex', 'you', 'echo'];
 export const VIA: readonly Via[] = ['page', 'app', 'geotalk', 'fake'];
 export const VISIBILITY: readonly Visibility[] = ['room', 'private'];
@@ -102,12 +105,17 @@ export interface Entry {
   observed: Observed;
   text: string;
   at: string;
-  /** Who should answer (participant ids). Everyone still sees the entry; absent means it's for everyone. */
+  /**
+   * Who the entry is for (participant ids): only they are woken by it. Everyone
+   * still sees it. Absent means it's for everyone; an empty list wakes nobody,
+   * which only geotalk's own quiet notices use.
+   */
   to?: string[];
   /**
-   * Written by geotalk when you switched a room setting that sessions must know
-   * about. It counts as yours, but isn't a post: it names no room, uses up or
-   * frees no app posts, and agents geotalk runs don't get it.
+   * Written by geotalk when you used a control that the others must know about.
+   * It counts as yours, but isn't a post: it names no room, and uses up or frees
+   * no app posts. Without `to` it is about the switch for file changes. With an
+   * empty `to` it is quiet: someone was removed or let back in.
    */
   notice?: true;
   /** Which connection posted it, for apps connected through the board tools. */
@@ -208,6 +216,9 @@ export function firstChars(entries: Entry[], maxChars = Infinity): Entry[] {
   return end < 0 ? entries : entries.slice(0, end);
 }
 
+/** Whether an entry is waiting for `reader` (see Entry.to). */
+const isFor = (e: Entry, reader: string) => !e.to || e.to.includes(reader);
+
 export class Room {
   readonly id: string;
   title: string;
@@ -221,6 +232,8 @@ export class Room {
   /** Per participant: the seq of the last entry it has read (0 = none). */
   readonly readUpTo: Record<string, number> = {};
   readonly lastReadAt: Record<string, string> = {};
+  /** Per participant: what its session hears with its next read (see PlaceNews). */
+  readonly news: Record<string, PlaceNews | undefined> = {};
   private readonly log: EventLog;
 
   constructor(id: string, log: EventLog, init: { title?: string; createdAt?: string; anonymous?: boolean } = {}) {
@@ -334,6 +347,7 @@ export class Room {
   /** Lets it back in, with its name and read marker as they were. */
   letBack(id: string): void {
     delete this.require(id).removed;
+    this.news[id] = 'returned';
     this.log.write('participant.returned', { participant: id });
   }
 
@@ -356,6 +370,7 @@ export class Room {
     const other = this.placeOf(p.who, link);
     if (other) delete other.link;
     p.link = link;
+    this.news[p.id] = 'taken';
   }
 
   /** Adds an entry. Text checks for posts from outside are in checkText; agent replies are kept exactly as received. */
@@ -378,9 +393,12 @@ export class Room {
     return entry;
   }
 
-  /** Room entries, the reader's own private entries, and everything for you. Notices are about app sessions only. */
+  /**
+   * Room entries, the reader's own private entries, and everything for you.
+   * Agents geotalk runs don't get the notice about file changes: they can't make any.
+   */
   canSee(reader: string, entry: Entry): boolean {
-    if (entry.notice && this.participant(reader)?.agent) return false;
+    if (entry.notice && !entry.to && this.participant(reader)?.agent) return false;
     return entry.visibility === 'room' || entry.author === reader || reader === YOU;
   }
 
@@ -390,18 +408,18 @@ export class Room {
     return this.entries.slice(from, Math.max(from, upTo)).filter((e) => e.author !== reader && this.canSee(reader, e));
   }
 
-  /** The oldest entry `reader` hasn't read yet that is waiting for it: one from you, for everyone, or naming it. */
+  /** The oldest entry `reader` hasn't read yet that is waiting for it: one for everyone, or naming it (see Entry.to). */
   firstNeeded(reader: string): Entry | undefined {
-    return this.unread(reader).find((e) => !e.to || e.to.includes(reader) || e.author === YOU);
+    return this.unread(reader).find((e) => isFor(e, reader));
   }
 
   needs(reader: string): boolean {
     return this.firstNeeded(reader) !== undefined;
   }
 
-  /** Whether a notice is waiting for `reader` (see Entry.notice). */
+  /** Whether a notice is waiting for `reader`. A quiet one doesn't count (see Entry.notice). */
   hasNotice(reader: string): boolean {
-    return this.unread(reader).some((e) => e.notice);
+    return this.unread(reader).some((e) => e.notice && isFor(e, reader));
   }
 
   /** The entries since your last post. A notice isn't one. */
@@ -428,6 +446,7 @@ export class Room {
     const to = from <= marker + 1 ? Math.max(marker, seen) : marker;
     this.readUpTo[reader] = to;
     this.lastReadAt[reader] = new Date().toISOString();
+    delete this.news[reader];
     this.log.write('read', {
       participant: reader,
       from: marker,
@@ -451,6 +470,7 @@ export class Room {
     const entries = this.unread(reader, to);
     this.readUpTo[reader] = to;
     this.lastReadAt[reader] = new Date().toISOString();
+    delete this.news[reader];
     this.log.write('read', {
       participant: reader,
       from,
@@ -471,7 +491,7 @@ export class Room {
       const { connection: _connection, ...rest } = entry; // ids of sessions are for you only
       return { ...rest, label };
     }
-    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to ? { to: entry.to } : {}), ...(entry.notice ? { notice: true } : {}) };
+    return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to?.length ? { to: entry.to } : {}), ...(entry.notice ? { notice: true } : {}) };
   }
 
   /** Applies one room line from a log. Returns false for lines that aren't room lines (or are malformed). */
@@ -505,8 +525,10 @@ export class Room {
         const p = typeof e.participant === 'string' ? this.participant(e.participant) : undefined;
         if (!p) return false;
         if (e.type === 'participant.removed') p.removed = { at: String(e.at ?? '') };
-        else if (e.type === 'participant.returned') delete p.removed;
-        else if (p.removed) p.removed.told = true;
+        else if (e.type === 'participant.returned') {
+          delete p.removed;
+          this.news[p.id] = 'returned';
+        } else if (p.removed) p.removed.told = true;
         return true;
       }
       case 'entry.posted': {
@@ -520,6 +542,7 @@ export class Room {
         if (typeof e.participant !== 'string' || typeof e.to !== 'number') return false;
         this.readUpTo[e.participant] = Math.max(this.readUpTo[e.participant] ?? 0, e.to);
         if (typeof e.at === 'string') this.lastReadAt[e.participant] = e.at;
+        delete this.news[e.participant];
         return true;
       }
       default:

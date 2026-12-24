@@ -95,6 +95,13 @@ export function settingsFiles(env: NodeJS.ProcessEnv = process.env): { claudeFil
   };
 }
 
+/**
+ * Whether this board may change the apps' settings. Each app uses one board at
+ * a time, so the test board may only when both apps' settings folders are set
+ * to other ones: otherwise Connect would move an app away from the main board.
+ */
+export const mayConnect = (testBoard: boolean, env: NodeJS.ProcessEnv = process.env): boolean => !testBoard || Boolean(env.CLAUDE_CONFIG_DIR && env.CODEX_HOME);
+
 const psArg = (a: string) => (/^[\w./:\\=-]+$/.test(a) ? a : `'${a.replace(/'/g, "''")}'`);
 const samePath = (a: unknown, b: string) =>
   typeof a === 'string' && (process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b));

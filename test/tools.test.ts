@@ -2,9 +2,9 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BoardRoom, CHANGES_NOTICE, type AgentSpec, type Hooks } from '../src/board.ts';
+import { BoardRoom, CHANGES_NOTICE, PEOPLE_NOTICE, type AgentSpec, type Hooks } from '../src/board.ts';
 import { RoomError, YOU, type LoggedEvent } from '../src/room.ts';
-import { checkArgs, INSTRUCTIONS, joined, QUIET_MS, READ_CHARS, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
+import { checkArgs, doing as doingNow, INSTRUCTIONS, joined, QUIET_MS, READ_CHARS, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
 import { CODE, FakeAgent, msgs, until } from './helpers.ts';
 
 /** A small board: rooms, change notices and switches, like the server's. */
@@ -102,7 +102,7 @@ test('listing rooms joins nothing; the first read or post joins', async () => {
   b.post(YOU, 'Hello');
   const listed = await call('codex', 'list_rooms');
   assert.equal(listed.rooms.length, 1);
-  assert.deepEqual([listed.rooms[0].room, listed.rooms[0].joined, listed.rooms[0].new_messages, listed.rooms[0].waiting_for_you], ['r1', false, 1, true]);
+  assert.deepEqual(listed.rooms[0], { room: 'r1', title: 'Room r1', joined: false }, 'nothing else about a room it is not in');
   assert.equal(b.room.participants.length, 1);
 
   const read = await call('codex', 'read_messages', { room: 'r1' });
@@ -236,7 +236,7 @@ test('a wait ends when its time is up, it is cancelled, the server stops, or the
   const { room, call, switchApp, listeners } = board();
   room('r1');
   await call('codex', 'read_messages', { room: 'r1' });
-  assert.deepEqual(await call('codex', 'wait_for_messages', {}, { holdMs: 10 }), { status: 'waiting' });
+  assert.deepEqual(await call('codex', 'wait_for_messages', {}, { holdMs: 10 }), { status: 'waiting', rooms: [{ room: 'r1', you_are: 'Codex app', app_posts_left: 20, participants: [] }] });
   const cancel = new AbortController();
   const cancelled = call('codex', 'wait_for_messages', {}, { signal: cancel.signal });
   cancel.abort();
@@ -478,10 +478,27 @@ test('in an anonymous room, nothing geotalk writes names an app or a model', asy
   doing['claude-session'] = { listening: true, idleMs: 0 };
 
   const list = await go('codex', 'list_rooms');
-  const kinds = () => Object.fromEntries(list.rooms[0].participants.map((p: any) => [p.id, p.kind]));
-  assert.deepEqual(kinds(), { you: 'the user, on the geotalk page', A: 'answers by itself', B: 'answers by itself', C: 'not connected', D: 'listening now' });
+  const statuses = Object.fromEntries(list.rooms[0].participants.map((p: any) => [p.id, p.status]));
+  assert.deepEqual(statuses, { you: undefined, A: 'answers by itself', B: 'answers by itself', C: 'away', D: 'listening' });
+  assert.deepEqual(list.rooms[0].participants.filter((p: any) => p.kind).map((p: any) => p.id), ['you']);
   online.delete('claude-session');
-  assert.equal((await go('codex', 'list_rooms')).rooms[0].participants.at(-1).kind, 'not connected');
+  assert.equal((await go('codex', 'list_rooms')).rooms[0].participants.at(-1).status, 'away');
+
+  // Removing, letting back in, and taking over a place.
+  await go('codex', 'read_messages', { room: 'r1', as: 'Agent B' }, { link: 'codex-second' });
+  b.remove('D');
+  await go('claude', 'read_messages', { room: 'r1' });
+  await go('claude', 'list_rooms');
+  b.letBack('D');
+  assert.match((await go('claude', 'read_messages', { room: 'r1' })).your_place, /let you back in/);
+  assert.equal((await go('claude', 'wait_for_messages', {}, { holdMs: 10 })).rooms.length, 1);
+  online.delete('claude-session');
+  assert.match((await go('claude', 'read_messages', { room: 'r1', as: 'Agent D' }, { link: 'claude-second' })).your_place, /taken over/);
+  await go('codex', 'read_messages', { room: 'r1', as: 'Agent D' }, { link: 'codex-second' });
+  await go('claude', 'read_messages', { room: 'r1', from: 1 }, { link: 'claude-second' });
+  await go('claude', 'read_messages', { room: 'r1', as: 'Agent D' }); // its old session, back in its place for what follows
+  online.delete('claude-second');
+  await go('claude', 'read_messages', { room: 'r1', as: 'Agent D' });
 
   // Why an agent failed can name its program. You see it; the others don't.
   for (const a of Object.values(agents)) a.failOn = a.inputs.length + 1;
@@ -545,7 +562,7 @@ test('file changes are off until you switch them on; every result about the room
   const state = async () => [
     (await call('claude', 'read_messages', { room: 'r1' })).mediator_can_approve_changes,
     (await call('claude', 'post_message', { room: 'r1', text: 'Hi' })).mediator_can_approve_changes,
-    (await call('codex', 'list_rooms')).rooms[0].mediator_can_approve_changes,
+    (await call('claude', 'list_rooms')).rooms[0].mediator_can_approve_changes,
   ];
   assert.deepEqual(await state(), [false, false, false]);
   for (const bad of [undefined, 'true', 1, null]) assert.throws(() => b.setApproveChanges(bad), /true or false/);
@@ -622,15 +639,23 @@ test('a post says which of its readers have left, not who may be writing an answ
   doing.busy = { listening: false, idleMs: QUIET_MS - 1 };
   doing.waiting = { listening: true, idleMs: 50 * QUIET_MS };
   const post = (more: object) => call('codex', 'post_message', { room: 'r1', text: 'x', ...more });
-  const gone = { name: 'Claude app', status: 'not connected' };
-  const away = { name: 'Claude app 2', status: 'not listening, last used geotalk 3 min ago' };
+  const gone = { name: 'Claude app', status: 'away' };
+  const away = { name: 'Claude app 2', status: 'away' };
   assert.deepEqual((await post({})).not_listening, [gone, away]);
   assert.deepEqual((await post({ to: ['Claude app 2', 'Claude app 3'] })).not_listening, [away]);
   assert.equal('not_listening' in (await post({ to: ['Claude app 4', 'Mediator'] })), false);
   assert.equal('not_listening' in (await post({ private: true })), false);
-  const kinds = (await call('codex', 'list_rooms')).rooms[0].participants.map((p: any) => p.kind);
-  assert.deepEqual(kinds.slice(1), ['app session; not connected', `app session; ${away.status}`, 'app session; not listening, last used geotalk less than a minute ago', 'app session; listening now']);
-  assert.equal(b.room.entries.length, 4, 'every post went through');
+  const others = [['Claude app', 'away'], ['Claude app 2', 'away'], ['Claude app 3', 'busy'], ['Claude app 4', 'listening']];
+  const seen = (people: any[]) => people.map((p) => [p.name, p.status]);
+  const listed = (await call('codex', 'list_rooms')).rooms[0];
+  assert.deepEqual([seen(listed.participants.slice(1)), listed.participants[1].kind], [others, 'app session']);
+  const read = await call('codex', 'read_messages', { room: 'r1' });
+  assert.deepEqual([seen(read.participants), read.app_posts_left], [others, 17], 'a read says the same, without the Mediator');
+  b.post(YOU, 'Go on');
+  const heard = await call('codex', 'wait_for_messages');
+  assert.deepEqual([seen(heard.participants), heard.app_posts_left], [others, 20], 'and so does a wait');
+  b.post(YOU, 'More');
+  assert.equal(b.room.entries.length, 6, 'every post went through');
 });
 
 // ---- removing someone -----------------------------------------------------------------
@@ -663,7 +688,7 @@ test('a removed session is told, can do nothing in the room, and can not get bac
   ] as const) {
     await assert.rejects(call('claude', name, { room: 'r1', ...args }), /removed you from this room/, JSON.stringify(args));
   }
-  assert.equal(b.room.entries.length, 1);
+  assert.deepEqual(b.room.entries.map((e) => e.text), [PEOPLE_NOTICE.removed('Agent B'), 'Not for B']);
   assert.deepEqual((await call('claude', 'list_rooms')).rooms.find((r: any) => r.room === 'r1').removed, true);
   assert.equal(logs.r1.filter((e) => e.type === 'participant.told').length, 1, 'noted once');
 
@@ -693,7 +718,8 @@ test('the others see that someone was removed and can not address it', async () 
   await call('claude', 'post_message', { room: 'r1', text: 'Hi' });
   await call('codex', 'read_messages', { room: 'r1' });
   b.remove('claude-app');
-  assert.match((await call('codex', 'list_rooms')).rooms[0].participants[1].kind, /^removed by the Mediator/);
+  assert.match((await call('codex', 'list_rooms')).rooms[0].participants[1].status, /^removed by the Mediator/);
+  assert.deepEqual((await call('codex', 'read_messages', { room: 'r1' })).participants, [], 'it is not there any more');
   await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Claude app'] }), /removed Claude app from this room/);
   assert.equal('not_listening' in (await call('codex', 'post_message', { room: 'r1', text: 'x' })), false);
   assert.equal((await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-other' })).you_are, 'Claude app 2', 'the name stays taken');
@@ -709,11 +735,130 @@ test('let back in, a session has its name and gets what it missed; both survive 
   b.letBack('claude-app');
   assert.equal(BoardRoom.restore('r1', logs.r1, quiet).room.require('claude-app').removed, undefined);
   const read = await call('claude', 'read_messages', { room: 'r1' });
-  assert.deepEqual([read.you_are, texts(read)], ['Claude app', ['Missed this']]);
+  assert.deepEqual([read.you_are, texts(read)], ['Claude app', [PEOPLE_NOTICE.removed('Claude app'), 'Missed this', PEOPLE_NOTICE.returned('Claude app')]]);
   b.remove('claude-app');
   assert.equal((await call('claude', 'wait_for_messages')).status, 'removed', 'a second removal is told again');
   assert.throws(() => b.remove(YOU), /can't remove yourself/);
   assert.throws(() => b.remove('nobody'), /No participant "nobody"/);
   b.stop();
   assert.throws(() => b.letBack('claude-app'), /stopped/);
+});
+
+test('a quiet notice wakes nobody and changes nothing else; it arrives with the next messages', async () => {
+  const { rooms, call, hooks, logs } = board();
+  const b = BoardRoom.create('r1', { settings: { turnLimit: 4, announceLabels: false, appPostLimit: 3 } }, hooks('r1'));
+  rooms.push(b);
+  await call('claude', 'post_message', { room: 'r1', text: 'For you', to: ['Mediator'] });
+  await call('codex', 'read_messages', { room: 'r1' });
+  let woken = false;
+  const waiting = call('codex', 'wait_for_messages', {}, { holdMs: 5_000 }).then((r) => ((woken = true), r));
+  b.remove('claude-app');
+  b.letBack('claude-app');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(woken, false);
+  assert.deepEqual([b.appPostsLeft(), b.room.title, b.summary().needsYou], [2, '', true], 'the post limit, the name and "Needs you" stay as they were');
+  const listed = (await call('codex', 'list_rooms')).rooms[0];
+  assert.deepEqual([listed.new_messages, listed.waiting_for_you], [2, false]);
+  b.setApproveChanges(true);
+  const heard = await waiting;
+  assert.deepEqual(texts(heard), [PEOPLE_NOTICE.removed('Claude app'), PEOPLE_NOTICE.returned('Claude app'), CHANGES_NOTICE.on], 'the notice about file changes still wakes everyone');
+  assert.deepEqual(heard.messages.map((m: any) => [m.notice, 'to' in m]), [[true, false], [true, false], [true, false]]);
+  const back = BoardRoom.restore('r1', logs.r1, quiet);
+  assert.deepEqual([back.room.title, back.appPostsLeft(), back.room.needs('claude-app')], ['', 2, true]);
+  assert.throws(() => b.post('codex-app', 'Sneaky', 'room', { to: [] }), /must be a list/, 'nobody else can post quietly');
+});
+
+test('agents geotalk runs get a quiet notice with their next input, and take no turn for it', async () => {
+  const { room, call, agents } = board();
+  const b = room('r1', { agents: [{ kind: 'echo' }] });
+  await call('claude', 'read_messages', { room: 'r1' });
+  b.remove('claude-app');
+  b.setApproveChanges(true);
+  await b.settled();
+  assert.deepEqual([b.status, b.turnsUsed], ['waiting', 0]);
+  b.post(YOU, 'Go');
+  await b.settled();
+  assert.ok(agents.A.inputs[0].endsWith(msgs('Mediator', PEOPLE_NOTICE.removed('Claude app'), 'Mediator', 'Go')), agents.A.inputs[0]);
+});
+
+test('your post wakes only those it names; the others get it with their next messages', async () => {
+  const { room, call, agents } = board();
+  const b = room('r1', { agents: [{ kind: 'echo' }, { kind: 'echo' }], turnLimit: 1 });
+  for (const app of ['claude', 'codex'] as const) await call(app, 'read_messages', { room: 'r1' });
+  let woken = false;
+  const passed = call('codex', 'wait_for_messages', {}, { holdMs: 5_000 }).then((r) => ((woken = true), r));
+  const named = call('claude', 'wait_for_messages', {}, { holdMs: 5_000 });
+  b.post(YOU, 'For Claude', 'room', { to: ['claude-app'] });
+  const heard = await named;
+  assert.deepEqual([texts(heard), heard.messages[0].to], [['For Claude'], ['Claude app']]);
+  await b.settled();
+  assert.deepEqual([woken, b.turnsUsed], [false, 0]);
+  b.post(YOU, 'For B', 'room', { to: ['B'] });
+  await b.settled();
+  assert.deepEqual(Object.keys(agents), ['B'], 'only the named agent took a turn');
+  assert.deepEqual(texts(await passed), ['For Claude', 'For B', 'B reply 1'], "B's answer is for everyone, so it wakes the other one, with all it missed");
+  assert.match(CHANGES_NOTICE.on, /If a post names who it is for, only they may make the change\./);
+  assert.match(INSTRUCTIONS, /If the post has "to", only those it names may make the change\./);
+});
+
+test('rooms it joined come first, by activity; the others only by number, so their order gives nothing away', async () => {
+  const { room, call } = board();
+  const all = [1, 2, 3, 4].map((n) => Object.assign(room(`r${n}`, { anonymous: true }), { number: n }));
+  await call('codex', 'read_messages', { room: 2 });
+  all[0].post(YOU, 'The newest activity');
+  all[2].join({ kind: 'echo' });
+  const { rooms } = await call('codex', 'list_rooms');
+  assert.deepEqual(rooms.map((r: any) => r.room), ['2', '4', '3', '1']);
+  for (const r of rooms.slice(1)) assert.deepEqual(Object.keys(r), ['room', 'title', 'joined']);
+  all[1].remove('A');
+  const removed = (await call('codex', 'list_rooms')).rooms.find((r: any) => r.room === '2');
+  assert.deepEqual(Object.keys(removed), ['room', 'title', 'joined', 'removed', 'note']);
+});
+
+test('a session is told once that it was let back in, or took over a place, also after a restart', async () => {
+  const { rooms, room, call, logs, hooks, online } = board();
+  const b = room('r1');
+  await call('claude', 'post_message', { room: 'r1', text: 'Hi' });
+  await call('claude', 'read_messages', { room: 'r1' });
+  b.remove('claude-app');
+  b.letBack('claude-app');
+  rooms[0] = BoardRoom.restore('r1', logs.r1, hooks('r1'));
+  assert.equal('your_place' in (await call('claude', 'post_message', { room: 'r1', text: 'A post is not a read' })), false);
+  assert.match((await call('claude', 'read_messages', { room: 'r1' })).your_place, /has let you back in/);
+  assert.equal('your_place' in (await call('claude', 'read_messages', { room: 'r1' })), false);
+  rooms[0] = BoardRoom.restore('r1', logs.r1, hooks('r1'));
+  assert.equal('your_place' in (await call('claude', 'read_messages', { room: 'r1' })), false, 'not again after a restart');
+
+  online.delete('claude-session');
+  const taken = await call('claude', 'read_messages', { room: 'r1', as: 'Claude app' }, { link: 'claude-new' });
+  assert.match(taken.your_place, /If you don't know this room's earlier messages, read again with from: 1\./);
+  assert.equal('first_time' in taken, false);
+  const again = await call('claude', 'read_messages', { room: 'r1', as: 'Claude app', from: 1 }, { link: 'claude-new' });
+  assert.deepEqual(['your_place' in again, texts(again)[0]], [false, 'Hi']);
+});
+
+test('you see that someone asked for a place an open session holds, until that is settled', async () => {
+  const { room, call, online } = board();
+  const b = room('r1', { anonymous: true });
+  await call('claude', 'read_messages', { room: 'r1' }); // Agent A
+  const asked = () => b.snapshot().participants.find((p) => p.id === 'A')!.askedFor;
+  const ask = (app: AppKind, as = 'Agent A') => call(app, 'read_messages', { room: 'r1', as }, { link: `${app}-new` });
+  assert.equal(asked(), null);
+  await assert.rejects(ask('codex'), { message: "You can't take that place." });
+  assert.equal(asked()?.who, 'codex');
+  await assert.rejects(ask('claude'), { message: "You can't take that place." });
+  assert.equal(asked()?.who, 'claude');
+  await assert.rejects(ask('claude', 'Mediator'), { message: "You can't take that place." });
+  assert.equal(b.snapshot().participants.filter((p) => p.askedFor).length, 1);
+  online.delete('claude-session');
+  assert.equal((await ask('claude')).you_are, 'Agent A');
+  assert.equal(asked(), null);
+});
+
+test('busy is for a minute after the last use, and a closed session is away', () => {
+  assert.equal(doingNow(true, { listening: true, idleMs: 9 * QUIET_MS }), 'listening');
+  assert.equal(doingNow(true, { listening: false, idleMs: QUIET_MS - 1 }), 'busy');
+  assert.equal(doingNow(true, { listening: false, idleMs: QUIET_MS }), 'away');
+  assert.equal(doingNow(true, { listening: false }), 'away');
+  assert.equal(doingNow(false, { listening: false, idleMs: 0 }), 'away');
 });

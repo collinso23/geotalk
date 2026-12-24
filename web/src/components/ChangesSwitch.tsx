@@ -17,7 +17,8 @@ export function ChangesSwitch({ room, announce, onUpdate }: Props) {
   const [busy, setBusy] = useState(false);
   const on = room.settings.approveChanges;
   const stopped = room.status === 'stopped';
-  const notice = room.entries.findLast((e) => e.notice);
+  // One with "to" is about something else (see Entry.notice).
+  const notice = room.entries.findLast((e) => e.notice && !e.to);
   const unseen = notice ? room.participants.filter((p) => p.via === 'app' && !p.removed && p.readUpTo < notice.seq).map((p) => p.label) : [];
 
   async function set(next: boolean) {

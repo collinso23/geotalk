@@ -358,12 +358,14 @@ test('you can add a connected session to a room, and the page can tell which one
     const [one, two] = [await make({}), await make({ opening: 'Hello' })];
     const caller = { as: 'claude', connection: 'conn-12345', session: 'session-abc' };
     const tool = (name: string, args: unknown = {}, more = {}) => s.call('POST', `/api/tools/${name}`, { ...caller, args, ...more });
-    const session = async () => (await s.call('GET', '/api/connections')).body.apps[0].open[0]?.sessions[0];
+    const session = async () => (await s.call('GET', '/api/connections')).body.apps[0].sessions[0];
     const add = (id: string, link = 'session-abc') => s.call('POST', `/api/rooms/${id}/join`, { session: link });
     await s.call('POST', '/api/connections/hello', { ...caller, sessions: ['session-abc'] });
     assert.equal((await add(two)).status, 409, 'it has not used geotalk yet');
     await tool('read_messages', { room: 1 });
-    assert.deepEqual((await session()).place, { number: 1, label: 'Agent A' });
+    const first = await session();
+    assert.deepEqual(first.places, [{ id: one, number: 1, label: 'Agent A' }]);
+    assert.deepEqual([first.connected, Date.now() - Date.parse(first.lastUsedAt) < 60_000], [true, true]);
 
     const waiting = tool('wait_for_messages', {}, { holdMs: 5_000 });
     while (!(await session()).listening) await new Promise((r) => setTimeout(r, 5));
@@ -371,10 +373,20 @@ test('you can add a connected session to a room, and the page can tell which one
     assert.deepEqual([added.status, added.body.label, added.body.who], [201, 'Agent A', 'claude']);
     const heard = (await waiting).body;
     assert.deepEqual([heard.room, heard.messages[0].text], ['2', 'Hello']);
-    assert.deepEqual((await session()).place, { number: 2, label: 'Agent A' }, 'its latest room');
+    assert.deepEqual((await session()).places.map((p: any) => p.number), [2, 1], 'its latest room first');
     assert.match((await add(two)).body.error, /already in this room/);
     assert.match((await add(one, 'someone-else')).body.error, /isn't connected/);
     assert.equal((await tool('read_messages', { room: 2 }, { session: undefined, connection: 'conn-99999' })).body.you_are, 'Agent B');
+
+    // Asking for a place in use: refused as always, and only you see that someone asked.
+    const asked = await tool('read_messages', { room: 2, as: 'Agent A' }, { session: undefined, connection: 'conn-99999' });
+    assert.deepEqual([asked.status, asked.body], [409, { error: "You can't take that place." }]);
+    const people = (await s.call('GET', `/api/rooms/${two}`)).body.participants;
+    assert.deepEqual(people.map((p: any) => p.askedFor?.who ?? null), [null, 'claude', null]);
+
+    await s.call('POST', '/api/connections/bye', { connection: 'conn-12345' });
+    const closed = (await s.call('GET', '/api/connections')).body.apps[0].sessions.find((x: any) => x.link === 'session-abc');
+    assert.deepEqual([closed.connected, closed.places.length, typeof closed.lastUsedAt], [false, 2, 'string'], 'a closed session is still known by its places');
   } finally {
     await s.close();
   }
@@ -481,6 +493,26 @@ test('the switch for file changes over the route, and refused calls in the log',
     assert.equal(await wait, 'cancelled');
     while (await listening()) await new Promise((r) => setTimeout(r, 5));
     assert.equal(readFileSync(join(runs, 'board', 'connections.jsonl'), 'utf8').split('tool.refused').length - 1, 2);
+  } finally {
+    await s.close();
+  }
+});
+
+test('your post over the route can name who it is for', async () => {
+  const s = await startBoard(tempRuns());
+  try {
+    const id = (await s.call('POST', '/api/rooms', {})).body.id;
+    const post = (body: object) => s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Hi', ...body });
+    const tool = (connection: string, name: string, args: unknown = {}, more = {}) => s.call('POST', `/api/tools/${name}`, { as: 'claude', connection, args, ...more });
+    for (const c of ['conn-aaaaa', 'conn-bbbbb']) await tool(c, 'read_messages', { room: 1 });
+    assert.equal('to' in (await post({})).body, false, 'for everyone unless you say otherwise');
+    for (const c of ['conn-aaaaa', 'conn-bbbbb']) await tool(c, 'read_messages', { room: 1 });
+    assert.deepEqual((await post({ text: 'Only B', to: ['B'] })).body.to, ['B']);
+    assert.equal((await tool('conn-aaaaa', 'wait_for_messages', {}, { holdMs: 20 })).body.status, 'waiting');
+    assert.deepEqual((await tool('conn-bbbbb', 'wait_for_messages', {}, { holdMs: 20 })).body.messages.map((m: any) => [m.text, m.to]), [['Only B', ['Agent B']]]);
+    for (const [to, status] of [[[], 400], ['B', 400], [null, 400], [['Q'], 404], [['you'], 400]] as const) assert.equal((await post({ to })).status, status, JSON.stringify(to));
+    await s.call('POST', `/api/rooms/${id}/remove`, { participant: 'B' });
+    assert.equal((await post({ to: ['B'] })).status, 409);
   } finally {
     await s.close();
   }

@@ -1,12 +1,18 @@
 import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
-import type { Entry, RoomSnapshot } from '../types.ts';
+import { sessionDoing, sessionOf, useNow } from '../format.ts';
+import type { AppState, Entry, ParticipantView, RoomSnapshot } from '../types.ts';
 
 const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
 
-function hint(room: RoomSnapshot): string {
+function hint(room: RoomSnapshot, picked: ParticipantView[]): string {
   const hasAgents = room.participants.some((p) => p.agent);
   const next = room.next?.label ?? 'the next agent';
+  if (picked.length > 0 && YOU_MAY_POST.includes(room.status)) {
+    const names = picked.map((p) => p.label).join(', ');
+    const halted = room.status !== 'waiting' && picked.some((p) => p.agent) ? ' Agents geotalk runs answer after you resume the room.' : '';
+    return `Everyone sees it, but it wakes only ${names}. If it approves a change, only they may make it.${halted}`;
+  }
   switch (room.status) {
     case 'waiting':
       return hasAgents ? 'Goes to everyone in the room. The next agent in order replies at once.' : 'Goes to everyone in the room.';
@@ -24,10 +30,16 @@ function hint(room: RoomSnapshot): string {
 }
 
 /** You post as the Mediator. Ctrl+Enter sends. You can draft while agents reply; sending waits until you may post. */
-export function PostBox({ room, onUpdate }: { room: RoomSnapshot; onUpdate: (room: RoomSnapshot) => void }) {
+export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: AppState[]; onUpdate: (room: RoomSnapshot) => void }) {
   const [text, setText] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  /** Who the post is for; nobody means everyone. Kept with its room, because the same ids exist in others. */
+  const [pick, setPick] = useState<{ room: string; ids: string[] }>({ room: room.id, ids: [] });
+  const now = useNow();
+  const others = room.participants.filter((p) => p.id !== 'you' && !p.removed);
+  const picked = pick.room === room.id ? others.filter((p) => pick.ids.includes(p.id)) : [];
+  const choose = (ids: string[]) => setPick({ room: room.id, ids });
   const canPost = YOU_MAY_POST.includes(room.status);
 
   async function submit(e?: FormEvent) {
@@ -35,8 +47,9 @@ export function PostBox({ room, onUpdate }: { room: RoomSnapshot; onUpdate: (roo
     if (!text.trim() || !canPost) return;
     setBusy(true);
     try {
-      await api<Entry>(`/api/rooms/${room.id}/post`, { as: 'you', text });
+      await api<Entry>(`/api/rooms/${room.id}/post`, { as: 'you', text, to: picked.length > 0 ? picked.map((p) => p.id) : undefined });
       setText('');
+      choose([]); // back to everyone, so nobody is left out by accident
       setError('');
       onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}`));
     } catch (err) {
@@ -65,9 +78,31 @@ export function PostBox({ room, onUpdate }: { room: RoomSnapshot; onUpdate: (roo
           }
         }}
       />
+      {others.length > 0 && room.status !== 'stopped' && (
+        <fieldset className="post-to">
+          <legend>For</legend>
+          <label className="check">
+            <input type="checkbox" checked={picked.length === 0} onChange={() => choose([])} />
+            <span>Everyone</span>
+          </label>
+          {others.map((p) => (
+            <label key={p.id} className="check">
+              <input
+                type="checkbox"
+                checked={picked.includes(p)}
+                onChange={(e) => choose(e.target.checked ? [...picked.map((x) => x.id), p.id] : picked.filter((x) => x !== p).map((x) => x.id))}
+              />
+              <span>
+                {p.label}
+                {p.via === 'app' && <span className="hint"> ({sessionDoing(sessionOf(apps, p), now)})</span>}
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      )}
       <div className="interject-row">
         <span id="post-hint" className="hint">
-          {hint(room)}
+          {hint(room, picked)}
         </span>
         <button type="submit" className="primary" aria-disabled={!canPost || busy}>
           Post as Mediator

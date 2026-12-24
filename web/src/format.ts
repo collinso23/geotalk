@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react';
 import type { Observed } from '../../src/room.ts';
-import type { AppState, ParticipantView, RoomSnapshot } from './types.ts';
+import { doing, type Doing } from '../../src/tools.ts';
+import type { AppState, KnownSession, ParticipantView, RoomSnapshot } from './types.ts';
 
 export const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -28,13 +30,25 @@ export const VIA_TEXT: Record<ParticipantView['via'], string> = {
   fake: 'fake (no model)',
 };
 
-export type SessionState = 'listening' | 'idle' | 'not connected';
+/** The time, kept up to date: a session goes from busy to away with nothing else happening. */
+export function useNow(everyMs = 5_000): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), everyMs);
+    return () => clearInterval(timer);
+  }, [everyMs]);
+  return now;
+}
 
-/** What a participant's app session is doing now. Two programs can serve one session, so either may be the one waiting. */
-export function sessionState(apps: AppState[], p: ParticipantView): SessionState {
-  const all = apps.filter((a) => a.app === p.who).flatMap((a) => a.open.flatMap((c) => c.sessions));
-  const mine = all.filter((s) => s.link === p.link);
-  return mine.some((s) => s.listening) ? 'listening' : mine.length > 0 ? 'idle' : 'not connected';
+/** The app session that has a participant's place. */
+export const sessionOf = (apps: AppState[], p: ParticipantView): KnownSession | undefined =>
+  p.link === undefined ? undefined : apps.find((a) => a.app === p.who)?.sessions.find((s) => s.link === p.link);
+
+/** What a session is doing now, in the words agents get too. */
+export function sessionDoing(s: KnownSession | undefined, now: number): Doing {
+  if (!s) return 'away';
+  // The clock ticks every few seconds, so a use can be a little newer than it.
+  return doing(s.connected, { listening: s.listening, ...(s.lastUsedAt ? { idleMs: Math.max(0, now - Date.parse(s.lastUsedAt)) } : {}) });
 }
 
 export function labelOf(room: RoomSnapshot, id: string): string {

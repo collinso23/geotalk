@@ -27,7 +27,7 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
             {author.agent.model ? ` (${author.agent.model})` : ''}
           </span>
         )}
-        {e.to && (
+        {e.to && e.to.length > 0 && (
           <span className={e.to.includes('you') ? 'badge needs-you' : 'kind'}>
             <span className="sr-only">for </span>
             <span aria-hidden="true">→ </span>
@@ -35,8 +35,8 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
           </span>
         )}
         {e.notice && (
-          <span className="badge" title="Geotalk wrote this when you used the switch.">
-            notice to sessions
+          <span className="badge" title={e.to ? 'Geotalk wrote this when you removed someone or let them back in. It wakes nobody.' : 'Geotalk wrote this when you used the switch. It wakes every session.'}>
+            {e.to ? 'quiet notice' : 'notice to sessions'}
           </span>
         )}
         {e.visibility === 'private' && <span className="badge private">Private to {label}</span>}

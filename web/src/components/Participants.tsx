@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
-import { colorOf, fmtTime, labelOf, sessionState, VIA_TEXT } from '../format.ts';
+import { colorOf, fmtTime, fmtWhen, labelOf, sessionDoing, sessionOf, useNow, VIA_TEXT } from '../format.ts';
 import { ModelPicker } from './ModelPicker.tsx';
-import type { AppState, Boot, Participant, ParticipantView, RoomSnapshot } from '../types.ts';
+import type { AppState, Boot, KnownSession, Participant, ParticipantView, RoomSnapshot } from '../types.ts';
 
 interface Props {
   room: RoomSnapshot;
@@ -13,9 +13,14 @@ interface Props {
 }
 
 export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
+  const now = useNow();
+  const appName = (who: string) => apps.find((a) => a.app === who)?.label ?? who;
   /** Which app or agent this is, and for app sessions what they're doing now. */
-  const kind = (p: ParticipantView) =>
-    p.via === 'app' ? `${apps.find((a) => a.app === p.who)?.label ?? p.who} · ${sessionState(apps, p)}` : `${p.who} · ${VIA_TEXT[p.via]}`;
+  const kind = (p: ParticipantView) => {
+    if (p.via !== 'app') return `${p.who} · ${VIA_TEXT[p.via]}`;
+    const s = sessionOf(apps, p);
+    return `${appName(p.who)} · ${sessionDoing(s, now)}${s && !s.connected ? ' (session closed)' : ''}`;
+  };
   return (
     <div className="participants">
       <ul>
@@ -35,7 +40,14 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
                   ? `removed ${fmtTime(p.removed.at)}: can’t read or post here`
                   : `read up to #${p.readUpTo} of ${room.entries.length}${p.lastReadAt ? `, last read ${fmtTime(p.lastReadAt)}` : ''}`}
             </span>
-            {p.id !== 'you' && room.status !== 'stopped' && <RemoveButton room={room} person={p} announce={announce} onUpdate={onUpdate} />}
+            {p.via === 'app' && <span className="hint which">{whichSession(room, p, sessionOf(apps, p))}</span>}
+            {p.askedFor && !p.removed && sessionOf(apps, p)?.connected && (
+              <p className="asked" role="status">
+                A {appName(p.askedFor.who)} session asked for this place at {fmtTime(p.askedFor.at)}. It was refused, because the session that has it is still open.{' '}
+                {p.askedFor.who === p.who ? 'To hand the place over, close this session, then ask again in the other one.' : `Only another ${appName(p.who)} session could take it.`}
+              </p>
+            )}
+            {p.id !== 'you' && room.status !== 'stopped' && <RemoveButton room={room} person={p} doing={doingText(room, p, sessionOf(apps, p), now)} announce={announce} onUpdate={onUpdate} />}
           </li>
         ))}
       </ul>
@@ -49,15 +61,39 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
   );
 }
 
+/** When a session last used geotalk and its names elsewhere, so you can tell which of your windows it is. */
+function whichSession(room: RoomSnapshot, p: ParticipantView, s: KnownSession | undefined): string {
+  const cameIn = p.lastReadAt !== null || room.entries.some((e) => e.author === p.id);
+  const elsewhere = (s?.places ?? []).filter((x) => x.id !== room.id).map((x) => `${x.label} in Room ${x.number}`);
+  const more = elsewhere.length > 3 ? ` and ${elsewhere.length - 3} more` : '';
+  return [
+    !cameIn ? 'added, hasn’t come in yet' : s?.lastUsedAt ? `last used geotalk ${fmtWhen(s.lastUsedAt)}` : 'no session known',
+    ...(elsewhere.length > 0 ? [`also ${elsewhere.slice(0, 3).join(', ')}${more}`] : []),
+  ].join(' · ');
+}
+
+/** What someone is doing now, for the question before you remove them. */
+function doingText(room: RoomSnapshot, p: ParticipantView, s: KnownSession | undefined, now: number): string {
+  if (p.agent) return room.active?.participant === p.id ? 'It’s writing a reply now, which is cut off.' : 'It isn’t writing a reply now.';
+  if (p.via !== 'app') return '';
+  switch (sessionDoing(s, now)) {
+    case 'listening':
+      return 'It’s listening now.';
+    case 'busy':
+      return 'It’s busy: it used geotalk less than a minute ago.';
+    case 'away':
+      return s?.lastUsedAt ? `It’s away: it last used geotalk ${fmtWhen(s.lastUsedAt)}.` : 'It’s away.';
+  }
+}
+
 /** Removes someone, or lets them back in. One button, so the keyboard focus stays where it was. */
-function RemoveButton({ room, person: p, announce, onUpdate }: Pick<Props, 'room' | 'announce' | 'onUpdate'> & { person: ParticipantView }) {
+function RemoveButton({ room, person: p, doing, announce, onUpdate }: Pick<Props, 'room' | 'announce' | 'onUpdate'> & { person: ParticipantView; doing: string }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
   async function press() {
     if (busy) return;
-    const cutOff = room.active?.participant === p.id ? ' The reply it is writing is cut off.' : '';
-    if (!p.removed && !confirm(`Remove ${p.label} from this room? It can’t read or post here until you let it back in.${cutOff} Its messages stay.`)) return;
+    if (!p.removed && !confirm(`Remove ${p.label} from this room?${doing && ` ${doing}`}\n\nIt can’t read or post here until you let it back in. Its messages stay.`)) return;
     setBusy(true);
     try {
       onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}/${p.removed ? 'let-back' : 'remove'}`, { participant: p.id }));
@@ -86,16 +122,17 @@ function RemoveButton({ room, person: p, announce, onUpdate }: Pick<Props, 'room
 }
 
 /** The open sessions that have used geotalk and aren't in this room, each once. */
-function sessionsToAdd(apps: AppState[], room: RoomSnapshot) {
-  const found = new Map<string, { link: string; name: string; listening: boolean }>();
+function sessionsToAdd(apps: AppState[], room: RoomSnapshot, now: number) {
+  const found: { link: string; name: string; doing: string }[] = [];
   for (const a of apps.filter((x) => x.on)) {
-    for (const s of a.open.flatMap((c) => c.sessions)) {
-      if (!s.lastToolAt || room.participants.some((p) => p.link === s.link)) continue;
-      const where = s.place ? `${s.place.label} in Room ${s.place.number}` : `in no room yet, last used ${fmtTime(s.lastToolAt)}`;
-      found.set(s.link, { link: s.link, name: `${a.label}, ${where}`, listening: s.listening || found.get(s.link)?.listening === true });
+    for (const s of a.sessions) {
+      if (!s.connected || !s.lastUsedAt || room.participants.some((p) => p.link === s.link)) continue;
+      const [place] = s.places;
+      const where = place ? `${place.label} in Room ${place.number}` : `in no room yet, last used ${fmtTime(s.lastUsedAt)}`;
+      found.push({ link: s.link, name: `${a.label}, ${where}`, doing: sessionDoing(s, now) });
     }
   }
-  return [...found.values()];
+  return found;
 }
 
 function JoinForm({ room, boot, apps, announce, onUpdate }: Props) {
@@ -112,7 +149,7 @@ function JoinForm({ room, boot, apps, announce, onUpdate }: Props) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const { anonymous } = room.settings;
-  const sessions = sessionsToAdd(apps, room);
+  const sessions = sessionsToAdd(apps, room, useNow());
   const chosen = sessions.find((s) => s.link === link);
   const history = room.entries.filter((e) => e.visibility === 'room').length;
 
@@ -164,13 +201,13 @@ function JoinForm({ room, boot, apps, announce, onUpdate }: Props) {
                 <option value="">Choose one</option>
                 {sessions.map((s) => (
                   <option key={s.link} value={s.link}>
-                    {s.name} ({s.listening ? 'listening' : 'idle'})
+                    {s.name} ({s.doing})
                   </option>
                 ))}
               </select>
             </label>
             <p className="hint">
-              It gets the whole conversation: {history} message{history === 1 ? '' : 's'}.{chosen && !chosen.listening ? ' It isn’t listening now, so say “check geotalk” there.' : ''}
+              It gets the whole conversation: {history} message{history === 1 ? '' : 's'}.{chosen && chosen.doing !== 'listening' ? ' It isn’t listening now, so say “check geotalk” there.' : ''}
             </p>
           </>
         ))}
