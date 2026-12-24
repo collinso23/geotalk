@@ -216,8 +216,24 @@ button.danger { color: var(--bad); }
   padding: 12px 14px;
   margin-bottom: 16px;
 }
-.title-line { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin-bottom: 6px; }
-.title-line h2 { margin: 0; overflow-wrap: anywhere; }
+/* In the side panel, which scrolls as one. */
+.room-side { display: flex; flex-direction: column; gap: 16px; }
+.side .controls { position: static; margin: 0; }
+.side .controls > .buttons { margin-bottom: 10px; }
+.side .controls .more, .side .controls .limit { margin-left: 0; }
+.side .controls .hint { overflow-wrap: anywhere; }
+.side .controls .extras { margin: 0; }
+.side .participants { margin: 0; }
+/* The room's name stays above the dialogue. */
+.room .room-head {
+  position: sticky;
+  top: 50px;
+  z-index: 4;
+  margin: -20px 0 4px;
+  padding: 20px 0 10px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
 .room-number { color: var(--muted); font-weight: 400; margin-right: 4px; }
 .rename { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .rename input { flex: 1 1 240px; min-width: 0; }

@@ -1,10 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
 import type { RoomSnapshot } from '../types.ts';
 
 interface Props {
   room: RoomSnapshot;
-  heading: RefObject<HTMLHeadingElement | null>;
   announce: (text: string) => void;
   onUpdate: (room: RoomSnapshot) => void;
 }
@@ -23,8 +22,8 @@ function copyBySelecting(text: string): boolean {
   }
 }
 
-/** The room's number and name, with the buttons to rename it and to send a session there. */
-export function RoomTitle({ room, heading, announce, onUpdate }: Props) {
+/** The buttons to rename the room and to send a session there. */
+export function RoomTitle({ room, announce, onUpdate }: Props) {
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -82,23 +81,18 @@ export function RoomTitle({ room, heading, announce, onUpdate }: Props) {
 
   return (
     <>
-      <div className="title-line">
-        <h2 id="room-h" tabIndex={-1} ref={heading}>
-          <span className="room-number">Room {room.number}</span> {room.title}
-        </h2>
-        {!editing && (
-          <div className="buttons">
-            <button type="button" className="small" ref={renameButton} onClick={() => setDraft(room.title)}>
-              Rename
+      {!editing && (
+        <div className="buttons">
+          <button type="button" className="small" ref={renameButton} onClick={() => setDraft(room.title)}>
+            Rename
+          </button>
+          {room.status !== 'stopped' && (
+            <button type="button" className="small" ref={copyButton} title={request} onClick={copy}>
+              Copy invite
             </button>
-            {room.status !== 'stopped' && (
-              <button type="button" className="small" ref={copyButton} title={request} onClick={copy}>
-                Copy invite
-              </button>
-            )}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
       {editing && (
         <form
           className="rename"

@@ -1,28 +1,20 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
-import { fmtWhen, labelOf, sessionState } from '../format.ts';
-import type { AppState, Boot, RoomSnapshot } from '../types.ts';
-import { AppLimit } from './AppLimit.tsx';
-import { ChangesSwitch } from './ChangesSwitch.tsx';
+import { labelOf } from '../format.ts';
+import type { RoomSnapshot } from '../types.ts';
 import { EntryItem } from './EntryItem.tsx';
-import { Participants } from './Participants.tsx';
 import { PostBox } from './PostBox.tsx';
-import { RoomTitle } from './RoomTitle.tsx';
-import { TurnControls } from './TurnControls.tsx';
 
 interface Props {
   room: RoomSnapshot;
-  boot: Boot;
-  /** The apps' sessions, kept up to date by the live updates. */
-  apps: AppState[];
   announce: (text: string) => void;
   onUpdate: (room: RoomSnapshot) => void;
 }
 
-export function RoomView({ room, boot, apps, announce, onUpdate }: Props) {
+/** The open room's dialogue. Its options and participants are in RoomSide. */
+export function RoomView({ room, announce, onUpdate }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const hasAgents = room.participants.some((p) => p.agent);
   const hasApps = room.participants.some((p) => p.via === 'app');
-  const listening = room.participants.filter((p) => p.via === 'app' && !p.removed && sessionState(apps, p) === 'listening').length;
 
   // Opening a room moves focus to its heading, so keyboard and screen reader users land in it.
   useEffect(() => heading.current?.focus({ preventScroll: true }), [room.id]);
@@ -59,18 +51,9 @@ export function RoomView({ room, boot, apps, announce, onUpdate }: Props) {
 
   return (
     <article className="room" aria-labelledby="room-h">
-      <div className="controls">
-        <RoomTitle key={`title ${room.id}`} room={room} heading={heading} announce={announce} onUpdate={onUpdate} />
-        {hasAgents ? <TurnControls key={room.id} room={room} onUpdate={onUpdate} /> : <p className="reason">{room.statusReason}</p>}
-        {hasApps && <AppLimit key={`apps ${room.id}`} room={room} hasAgents={hasAgents} listening={listening} onUpdate={onUpdate} />}
-        {hasApps && <ChangesSwitch key={`changes ${room.id}`} room={room} announce={announce} onUpdate={onUpdate} />}
-        <p className="hint">
-          {room.settings.anonymous ? 'Anonymous: agents don’t see which app or model anyone is · ' : ''}Log: {boot.runsDir}\{room.id}.jsonl · created {fmtWhen(room.createdAt)}
-          {room.restored ? ' · rebuilt from its log after a server restart' : ''}
-        </p>
-      </div>
-
-      <Participants room={room} boot={boot} apps={apps} announce={announce} onUpdate={onUpdate} />
+      <h2 className="room-head" id="room-h" tabIndex={-1} ref={heading}>
+        <span className="room-number">Room {room.number}</span> {room.title}
+      </h2>
 
       <h3 className="sr-only">Messages</h3>
       {room.entries.length === 0 && <p className="empty">No messages yet.</p>}

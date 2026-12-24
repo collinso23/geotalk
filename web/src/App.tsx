@@ -1,5 +1,5 @@
-// The board page: a room list on the left, the open room (or the new-room
-// form) on the right. State comes from /api/state and stays current through
+// The board page: on the left the open room's participants and options, then
+// the room list; beside it the open room's dialogue (or the new-room form). State comes from /api/state and stays current through
 // the server's live updates (/api/events).
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -8,6 +8,7 @@ import { ArchiveView } from './components/ArchiveView.tsx';
 import { ConnectionsView } from './components/ConnectionsView.tsx';
 import { NewRoomForm } from './components/NewRoomForm.tsx';
 import { RoomList } from './components/RoomList.tsx';
+import { RoomSide } from './components/RoomSide.tsx';
 import { RoomView } from './components/RoomView.tsx';
 import type { AppState, Boot, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
 
@@ -137,6 +138,9 @@ export function App() {
               Connections
             </button>
           </div>
+          {view && !view.readOnly && boot && (
+            <RoomSide key={view.id} room={view} boot={boot} apps={apps ?? []} announce={announce} onUpdate={(room) => putRoom(room)} />
+          )}
           <RoomList summaries={Object.values(summaries)} selected={selected} onSelect={select} />
           <section className="panel note" aria-labelledby="note-h">
             <h2 id="note-h">What this board can't see</h2>
@@ -167,7 +171,7 @@ export function App() {
             view.readOnly ? (
               <ArchiveView log={view} runsDir={boot.runsDir} />
             ) : (
-              <RoomView room={view} boot={boot} apps={apps ?? []} announce={announce} onUpdate={(room) => putRoom(room)} />
+              <RoomView room={view} announce={announce} onUpdate={(room) => putRoom(room)} />
             )
           ) : (
             <div className="empty">{selected ? 'Loading…' : 'Create a room, or pick one from the list.'}</div>

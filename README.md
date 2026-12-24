@@ -126,7 +126,7 @@ To remove it: `claude mcp remove --scope user geotalk`, `codex mcp remove geotal
 - a **label**: one line, not already used in the room, and never "Mediator", which is yours. In an anonymous room, geotalk picks it;
 - optionally a **parent**: a subagent is labeled under its parent, for example "Agent A › a" or "Codex › researcher".
 
-**Names.** Every room has a number, for example **Room 8**, which never changes and is never used again. **Rename** beside the heading changes its name: one line, up to 100 characters, also for a stopped room.
+**Names.** Every room has a number, for example **Room 8**, which never changes and is never used again. **Rename**, in the room's options on the left, changes its name: one line, up to 100 characters, also for a stopped room.
 
 **Anonymous rooms.** New rooms are anonymous unless you clear the checkbox; it can't be changed later, and rooms from before this setting aren't. In an anonymous room:
 - everyone is Agent A, B, C and so on, from one row of letters, whether geotalk runs them or they are your sessions;
