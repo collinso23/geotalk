@@ -21,6 +21,10 @@ export const YOU = 'you';
 export const ANONYMOUS_NOTE =
   "This room is anonymous. Don't say or ask which model, app or company anyone is, yourself included, and don't claim to be something you're not.";
 
+/** What a removed participant's session is told, whatever it tries in the room. */
+export const REMOVED_NOTE =
+  "The Mediator removed you from this room. You can't read or post there any more. Stop any work that was asked for there, and don't try to get back in under any name. Tell your user; only they can let you back in, on the geotalk page.";
+
 export type Who = 'claude' | 'codex' | 'you' | 'echo';
 /** How a participant is connected: page = you; app = a standalone app (Stage 2); geotalk = run by geotalk; fake = echo or a test fake. */
 export type Via = 'page' | 'app' | 'geotalk' | 'fake';
@@ -83,6 +87,12 @@ export interface Participant {
    * conversation as text in their input.
    */
   view?: View;
+  /**
+   * You removed it from the room. Its name and its messages stay, but it can't
+   * read, post or take turns until you let it back in. `told`: its session has
+   * had a result that says so.
+   */
+  removed?: { at: string; told?: true };
 }
 
 export interface Entry {
@@ -293,6 +303,7 @@ export class Room {
     const own = (spec.label ?? '').trim();
     if (own.length > 60) throw new RoomError('invalid', 'The label is too long (max 60 characters).');
     const parent = spec.parent === undefined || spec.parent === '' ? undefined : this.require(spec.parent);
+    if (parent?.removed) throw new RoomError('conflict', `${parent.label} was removed from this room.`);
     const id = this.resolveId({ ...spec, label: own, parent: parent?.id });
     let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent || (this.anonymous && id !== YOU) ? `Agent ${id}` : id);
     if (parent) label = `${parent.label} › ${label}`;
@@ -311,6 +322,27 @@ export class Room {
   rename(title: string): void {
     this.log.write('room.renamed', { from: this.title, to: title });
     this.title = title;
+  }
+
+  /** Takes a participant out of the room. It stays listed, so its messages keep their sender and nobody gets its name. */
+  remove(id: string): void {
+    const at = new Date().toISOString();
+    this.require(id).removed = { at };
+    this.log.write('participant.removed', { participant: id });
+  }
+
+  /** Lets it back in, with its name and read marker as they were. */
+  letBack(id: string): void {
+    delete this.require(id).removed;
+    this.log.write('participant.returned', { participant: id });
+  }
+
+  /** Notes that a removed participant's session knows it. */
+  toldRemoved(id: string): void {
+    const p = this.require(id);
+    if (!p.removed || p.removed.told) return;
+    p.removed.told = true;
+    this.log.write('participant.told', { participant: id });
   }
 
   /** Gives a place to a session that came back for it. A session has one place per room, so it leaves any other. */
@@ -465,6 +497,16 @@ export class Room {
         const p = typeof e.participant === 'string' ? this.participant(e.participant) : undefined;
         if (!p || typeof e.link !== 'string') return false;
         this.setLink(p, e.link);
+        return true;
+      }
+      case 'participant.removed':
+      case 'participant.returned':
+      case 'participant.told': {
+        const p = typeof e.participant === 'string' ? this.participant(e.participant) : undefined;
+        if (!p) return false;
+        if (e.type === 'participant.removed') p.removed = { at: String(e.at ?? '') };
+        else if (e.type === 'participant.returned') delete p.removed;
+        else if (p.removed) p.removed.told = true;
         return true;
       }
       case 'entry.posted': {

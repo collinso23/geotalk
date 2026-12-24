@@ -22,7 +22,7 @@ export function RoomView({ room, boot, apps, announce, onUpdate }: Props) {
   const heading = useRef<HTMLHeadingElement>(null);
   const hasAgents = room.participants.some((p) => p.agent);
   const hasApps = room.participants.some((p) => p.via === 'app');
-  const listening = room.participants.filter((p) => p.via === 'app' && sessionState(apps, p) === 'listening').length;
+  const listening = room.participants.filter((p) => p.via === 'app' && !p.removed && sessionState(apps, p) === 'listening').length;
 
   // Opening a room moves focus to its heading, so keyboard and screen reader users land in it.
   useEffect(() => heading.current?.focus({ preventScroll: true }), [room.id]);

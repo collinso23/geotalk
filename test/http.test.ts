@@ -456,6 +456,17 @@ test('the switch for file changes over the route, and refused calls in the log',
     assert.equal(lines[lines.indexOf(refused[0]) - 1].type, 'tool.called');
     assert.doesNotMatch(text, /Words nobody/);
 
+    const who = (await s.call('GET', `/api/rooms/${id}`)).body.participants[1].id;
+    const removed = await s.call('POST', `/api/rooms/${id}/remove`, { participant: who });
+    assert.deepEqual([removed.status, Boolean(removed.body.participants[1].removed)], [200, true]);
+    assert.deepEqual((await s.call('GET', '/api/connections')).body.apps.find((a: any) => a.app === 'codex').rooms, []);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/post`, { as: who, text: 'By the side door' })).status, 409);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/read`, { as: who })).status, 409);
+    assert.match((await s.call('POST', `/api/rooms/${id}/join`, { session: 'sess-12345' })).body.error, /Let back in/);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/remove`, { participant: 'you' })).status, 400);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/remove`, {})).status, 404);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/let-back`, { participant: who })).body.participants[1].removed, undefined);
+
     // A wait the app gives up on is not a refusal.
     const gaveUp = new AbortController();
     const wait = fetch(`http://127.0.0.1:${s.port}/api/tools/wait_for_messages`, {

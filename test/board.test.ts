@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BoardRoom } from '../src/board.ts';
 import { YOU } from '../src/room.ts';
-import { CODE, msgs, setup, until } from './helpers.ts';
+import { CODE, FakeAgent, msgs, setup, until } from './helpers.ts';
 
 const authors = (b: BoardRoom) => b.room.entries.map((e) => e.author);
 
@@ -336,4 +336,38 @@ test('each input gets its own code', async () => {
   const codes = agents.A.inputs.map((i) => /Message code: (\w+)\./.exec(i)?.[1]);
   assert.match(codes[0] ?? '', /^[0-9a-f]{8}$/);
   assert.notEqual(codes[0], codes[1]);
+});
+
+test('removing an agent cuts off its reply and passes the turn on; let back in, it carries on', async () => {
+  const agents: Record<string, FakeAgent> = {};
+  const events: string[] = [];
+  const b = BoardRoom.create(
+    'r',
+    { settings: { turnLimit: 20, announceLabels: false }, agents: [{ kind: 'echo' }, { kind: 'echo' }, { kind: 'echo' }] },
+    { log: { write: (type) => void events.push(type) }, onChange() {}, newCode: () => CODE, makeAgent: (p) => (agents[p.id] ??= Object.assign(new FakeAgent(p.id), { hold: true })) },
+  );
+  b.post(YOU, 'Go');
+  await until(() => agents.A?.waiting === true);
+  agents.A.finish();
+  await until(() => agents.B?.waiting === true);
+  b.remove('B');
+  await until(() => agents.C?.waiting === true);
+  assert.ok(events.includes('turn.aborted'));
+  assert.deepEqual([b.status, b.turnsUsed, b.agentIds()], ['running', 1, ['A', 'C']]);
+  assert.deepEqual(b.room.entries.map((e) => e.author), [YOU, 'A']);
+  agents.C.finish();
+  await until(() => agents.A.waiting);
+  agents.A.finish();
+  await until(() => agents.C.waiting);
+  b.remove('A');
+  b.remove('C');
+  await b.settled();
+  assert.deepEqual([b.status, b.agentIds()], ['waiting', []]);
+  const turns = agents.B.inputs.length;
+  b.letBack('B');
+  await until(() => agents.B.waiting);
+  assert.equal(agents.B.inputs.length, turns + 1);
+  assert.match(agents.B.inputs.at(-1) ?? '', /Go[^]*A reply 1[^]*C reply 1/, 'it gets everything it missed');
+  b.stop();
+  await b.settled();
 });

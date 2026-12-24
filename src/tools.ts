@@ -4,7 +4,7 @@
 // when the server isn't running.
 
 import type { BoardRoom } from './board.ts';
-import { ANONYMOUS_NOTE, MAX_TEXT, RoomError, YOU, type Entry, type Participant, type ReadEntry } from './room.ts';
+import { ANONYMOUS_NOTE, MAX_TEXT, REMOVED_NOTE, RoomError, YOU, type Entry, type Participant, type ReadEntry } from './room.ts';
 import { foldName } from './text.ts';
 
 /** The apps that can connect. The tools act as one of these, never as you. */
@@ -262,9 +262,17 @@ function findRoom(asked: string | number, ctx: ToolContext): BoardRoom {
 
 type Caller = Pick<ToolCall, 'app' | 'link'>;
 
+/** Refuses a session you removed from the room, and notes that it knows. */
+function checkIn(b: BoardRoom, p: Participant | undefined): void {
+  if (!p?.removed) return;
+  b.toldRemoved(p.id);
+  throw new RoomError('conflict', REMOVED_NOTE);
+}
+
 /** The session's own participant in a room, joining first if needed. */
 export function joined(b: BoardRoom, { app, link }: Caller): Participant {
   const existing = b.room.placeOf(app, link);
+  checkIn(b, existing);
   if (existing) return existing;
   if (b.settings.anonymous) return b.join({ who: app, via: 'app', link });
   let label = APP_LABEL[app];
@@ -277,9 +285,10 @@ export function joined(b: BoardRoom, { app, link }: Caller): Participant {
  * refusal has the same words: the reason could say what someone else is.
  */
 function takeBack(b: BoardRoom, name: string, { app, link }: Caller, ctx: ToolContext): Participant {
+  checkIn(b, b.room.placeOf(app, link)); // or a removed session could come back as someone else
   const p = b.room.named(name);
   if (p && p === b.room.placeOf(app, link)) return p;
-  if (!p || p.via !== 'app' || p.who !== app || p.parent || !ctx.isGone(app, p.link)) {
+  if (!p || p.via !== 'app' || p.who !== app || p.parent || p.removed || !ctx.isGone(app, p.link)) {
     throw new RoomError('conflict', "You can't take that place.");
   }
   // A session that joined as someone new before asking leaves that place behind.
@@ -291,7 +300,7 @@ function findParticipant(b: BoardRoom, name: string): Participant {
   if (['you', 'user', 'mediator'].includes(foldName(name))) return b.room.require(YOU);
   const found = b.room.named(name);
   if (found) return found;
-  throw new RoomError('missing', `Nobody called "${name}" is in this room. In it: ${b.room.participants.map((p) => p.label).join(', ')}.`);
+  throw new RoomError('missing', `Nobody called "${name}" is in this room. In it: ${b.room.participants.filter((p) => !p.removed).map((p) => p.label).join(', ')}.`);
 }
 
 // ---- results ----------------------------------------------------------------
@@ -316,7 +325,7 @@ function presence(p: Participant, ctx: ToolContext): string {
 /** The sessions a post is for that have left the discussion, as far as geotalk can tell. */
 function notListening(b: BoardRoom, author: Participant, entry: Entry, ctx: ToolContext): { name: string; status: string }[] {
   return b.room.participants
-    .filter((p) => p.via === 'app' && p !== author && (!entry.to || entry.to.includes(p.id)))
+    .filter((p) => p.via === 'app' && !p.removed && p !== author && (!entry.to || entry.to.includes(p.id)))
     .filter((p) => {
       const app = p.who as AppKind;
       if (!ctx.isConnected(app, p.link)) return true;
@@ -329,6 +338,7 @@ function notListening(b: BoardRoom, author: Participant, entry: Entry, ctx: Tool
 /** How someone answers. In an anonymous room, only that. */
 function kindOf(b: BoardRoom, p: Participant, ctx: ToolContext): string {
   if (p.id === YOU) return 'the user, on the geotalk page';
+  if (p.removed) return 'removed by the Mediator; can\'t read or post here';
   const app = p.via === 'app';
   if (b.settings.anonymous) return p.agent ? 'answers by itself' : app ? presence(p, ctx) : 'not connected';
   if (p.agent) return p.parent ? 'subagent run by geotalk; sees only what is posted' : 'agent run by geotalk; answers by itself, sees only what is posted';
@@ -342,7 +352,9 @@ function listRooms({ app, link }: Caller, ctx: ToolContext): Record<string, unkn
     .filter((b) => b.status !== 'stopped')
     .sort((a, b) => activity(b).localeCompare(activity(a)));
   const rooms = open.slice(0, MAX_ROOMS).map((b) => {
-    const me = b.room.placeOf(app, link);
+    const place = b.room.placeOf(app, link);
+    if (place?.removed) return { room: roomName(b), title: b.room.title || 'Untitled room', joined: false, removed: true, note: REMOVED_NOTE };
+    const me = place;
     const unread = me ? b.room.unread(me.id) : b.room.entries.filter((e) => e.visibility === 'room');
     return {
       room: roomName(b),
@@ -432,7 +444,7 @@ const wakes = (b: BoardRoom, p: Participant) => b.room.hasNotice(p.id) || (b.app
 
 /**
  * Holds the request until something in one of the session's open rooms needs
- * it, all its rooms are stopped, or `holdMs` passes ("waiting": src/mcp.ts then
+ * it, you remove it from one, all its rooms are stopped, or `holdMs` passes ("waiting": src/mcp.ts then
  * asks again). The rooms are looked up each time, so a session also hears a
  * room you add it to during the wait.
  */
@@ -453,10 +465,22 @@ function waitForMessages(call: ToolCall, ctx: ToolContext): Promise<Record<strin
       if (done) return;
       try {
         ctx.checkAccess(call.app);
-        const joinedRooms = ctx.rooms().flatMap((b) => {
+        const places = ctx.rooms().flatMap((b) => {
           const p = b.room.placeOf(call.app, call.link);
           return p ? [{ b, p }] : [];
         });
+        // Said once per removal; after that the room just isn't waited for.
+        const removed = places.find(({ p }) => p.removed && !p.removed.told);
+        if (removed) {
+          const { b, p } = removed;
+          b.toldRemoved(p.id);
+          finish(() => resolve({ status: 'removed', room: roomName(b), title: b.room.title || 'Untitled room', you_were: p.label, messages: [], note: REMOVED_NOTE }));
+          return;
+        }
+        const joinedRooms = places.filter(({ p }) => !p.removed);
+        if (joinedRooms.length === 0 && places.length > 0) {
+          throw new RoomError('conflict', 'The Mediator removed you from every room you had joined, so there is nothing to wait for. Tell your user.');
+        }
         if (joinedRooms.length === 0) {
           throw new RoomError('conflict', "You haven't joined a room yet, so there is nothing to wait for. Call read_messages with the room your user means, then wait.");
         }

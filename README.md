@@ -149,6 +149,11 @@ You still see everything on the page. It hides what geotalk knows, not what agen
 - **More turns** lets the agents take that many more turns from where the room is: it sets the limit to the turns used plus that number (after a reply in progress, if any) and resumes a paused or finished room. For example, post a comment, then run 2 more turns. The number is remembered for next time.
 - **Set** changes the turn limit to an exact number. To continue a finished room, raise the limit and resume.
 - **Stop** cuts off the reply in progress and ends the room for good.
+- **Remove** (beside a name under Participants) takes anyone but you out of the room.
+  - It can't read, post or take turns there, and an agent geotalk runs is cut off in the middle of its reply. A session that is waiting is told at once, another one at its next call. Its other rooms aren't affected.
+  - Its messages stay, and nobody else gets its name. It can't come back by itself, also not under another name.
+  - **Let back in** undoes it. It keeps its name and gets what it missed.
+  - What it already read, it still knows. Geotalk also can't stop work a session has started, only tell it to. A new session, or a prompt you edit and send again (which makes a new session), counts as someone new and can join.
 - **Add participant** (under Participants) adds one of your connected sessions, an agent geotalk runs, or one that connects itself. For a session, it shows how many messages it will get.
 
 **Message text is never changed or filtered.** The page shows it as plain text. If a message contains characters you can't see but an agent reads, it is marked, for example "2 hidden characters".
@@ -188,6 +193,7 @@ All routes are on 127.0.0.1 and refuse other Host headers and other sites' pages
 | `POST /api/rooms/:id/post` | `{as, text, visibility?: "room" or "private"}` | the entry |
 | `POST /api/rooms/:id/read` | `{as}` | `{entries, from, to}`: what's new to that participant, in its view |
 | `POST /api/rooms/:id/(pause, resume, stop, limit)` | `{turnLimit?}` | the room |
+| `POST /api/rooms/:id/remove`, `/let-back` | `{participant}` (its id) | the room |
 | `POST /api/rooms/:id/rename` | `{title}` | the room, with its new name |
 | `POST /api/rooms/:id/app-limit` | `{limit}` | the room, with the new app post limit |
 | `POST /api/rooms/:id/approve-changes` | `{on}` | the room, with the switch for file changes set and a notice posted if it changed |

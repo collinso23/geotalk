@@ -18,10 +18,10 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
     p.via === 'app' ? `${apps.find((a) => a.app === p.who)?.label ?? p.who} · ${sessionState(apps, p)}` : `${p.who} · ${VIA_TEXT[p.via]}`;
   return (
     <section className="panel participants" aria-labelledby="people-h">
-      <h3 id="people-h">Participants ({room.participants.length})</h3>
+      <h3 id="people-h">Participants ({room.participants.filter((p) => !p.removed).length})</h3>
       <ul>
         {room.participants.map((p) => (
-          <li key={p.id} className={`person person-${colorOf(room, p.id)}`}>
+          <li key={p.id} className={`person person-${colorOf(room, p.id)}${p.removed ? ' removed' : ''}`}>
             <span className="who">{p.label}</span>
             <span className="hint">
               {kind(p)}
@@ -32,8 +32,11 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
             <span className="hint marker">
               {p.id === 'you'
                 ? 'sees everything here'
-                : `read up to #${p.readUpTo} of ${room.entries.length}${p.lastReadAt ? `, last read ${fmtTime(p.lastReadAt)}` : ''}`}
+                : p.removed
+                  ? `removed ${fmtTime(p.removed.at)}: can’t read or post here`
+                  : `read up to #${p.readUpTo} of ${room.entries.length}${p.lastReadAt ? `, last read ${fmtTime(p.lastReadAt)}` : ''}`}
             </span>
+            {p.id !== 'you' && room.status !== 'stopped' && <RemoveButton room={room} person={p} announce={announce} onUpdate={onUpdate} />}
           </li>
         ))}
       </ul>
@@ -44,6 +47,42 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
         </details>
       )}
     </section>
+  );
+}
+
+/** Removes someone, or lets them back in. One button, so the keyboard focus stays where it was. */
+function RemoveButton({ room, person: p, announce, onUpdate }: Pick<Props, 'room' | 'announce' | 'onUpdate'> & { person: ParticipantView }) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function press() {
+    if (busy) return;
+    const cutOff = room.active?.participant === p.id ? ' The reply it is writing is cut off.' : '';
+    if (!p.removed && !confirm(`Remove ${p.label} from this room? It can’t read or post here until you let it back in.${cutOff} Its messages stay.`)) return;
+    setBusy(true);
+    try {
+      onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}/${p.removed ? 'let-back' : 'remove'}`, { participant: p.id }));
+      setError('');
+      announce(p.removed ? `${p.label} is back in the room.` : `${p.label} was removed.`);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button type="button" className={p.removed ? 'small' : 'small danger'} onClick={press}>
+        {p.removed ? 'Let back in' : 'Remove'}
+        <span className="sr-only">: {p.label}</span>
+      </button>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -191,7 +230,7 @@ function JoinForm({ room, boot, apps, announce, onUpdate }: Props) {
               <select value={parent} onChange={(e) => setParent(e.target.value)}>
                 <option value="">Nobody</option>
                 {room.participants
-                  .filter((p) => p.id !== 'you')
+                  .filter((p) => p.id !== 'you' && !p.removed)
                   .map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}

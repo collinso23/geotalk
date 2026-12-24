@@ -16,7 +16,7 @@ import {
   checkText,
   checkTitle,
   firstChars,
-  LOG_FORMAT,
+  LOG_FORMAT, REMOVED_NOTE,
   Room,
   RoomError,
   YOU,
@@ -252,9 +252,9 @@ export class BoardRoom {
 
   // ---- participants ---------------------------------------------------------
 
-  /** The agents geotalk runs here, in speaking order. */
+  /** The agents geotalk runs here, in speaking order, without those you removed. */
   agentIds(): string[] {
-    return this.room.participants.filter((p) => p.agent).map((p) => p.id);
+    return this.room.participants.filter((p) => p.agent && !p.removed).map((p) => p.id);
   }
 
   /** Adds an agent for geotalk to run. It joins the end of the turn order and gets the history on its first turn. */
@@ -300,6 +300,34 @@ export class BoardRoom {
     return this.room.join({ id, label: spec.label, who: spec.kind, via: spec.kind === 'echo' ? 'fake' : 'geotalk', parent: parent?.id, agent });
   }
 
+  /** Removes a participant from the room. If it is an agent writing its reply, that reply is cut off. */
+  remove(id: unknown): void {
+    const p = this.room.require(id);
+    if (p.id === YOU) throw new RoomError('invalid', "You can't remove yourself.");
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (p.removed) return;
+    this.noteReopen();
+    this.room.remove(p.id);
+    if (this.active?.participant === p.id) this.active.controller.abort();
+    this.changed();
+  }
+
+  /** Lets a removed participant back in. What it missed is new to it. */
+  letBack(id: unknown): void {
+    const p = this.room.require(id);
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (!p.removed) return;
+    this.noteReopen();
+    this.room.letBack(p.id);
+    this.changed();
+    if (p.agent) this.wake(`${p.label} is back.`);
+  }
+
+  toldRemoved(id: string): void {
+    this.noteReopen();
+    this.room.toldRemoved(id);
+  }
+
   /** Gives a place back to its session (see Room.relink). */
   relink(id: string, link: string): void {
     this.noteReopen();
@@ -317,6 +345,7 @@ export class BoardRoom {
   post(author: string, text: unknown, visibility: Visibility = 'room', options: PostOptions = {}): Entry {
     const p = this.room.require(author);
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which posts its replies at its turns.`);
+    if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
     if (author === YOU && !YOU_MAY_POST.includes(this.status)) {
       throw new RoomError('conflict', this.status === 'pausing' ? 'Wait for the pause to take effect, then post.' : 'Pause the room before posting.');
@@ -339,6 +368,8 @@ export class BoardRoom {
     if (!Array.isArray(to) || to.length === 0) throw new RoomError('invalid', '"to" must be a list of participants.');
     if (visibility === 'private') throw new RoomError('invalid', "A private entry can't be addressed to anyone: nobody else in the room sees it.");
     const ids = [...new Set(to.map((id) => this.room.require(id).id))];
+    const gone = ids.map((id) => this.room.require(id)).find((p) => p.removed);
+    if (gone) throw new RoomError('conflict', `The Mediator removed ${gone.label} from this room. Leave that name out of "to".`);
     if (ids.includes(author)) throw new RoomError('invalid', "A post can't be addressed to its own author.");
     return ids;
   }
@@ -390,6 +421,7 @@ export class BoardRoom {
   readAs(reader: string, options: { rereadFrom?: number; maxChars?: number; connection?: string } = {}): { entries: ReadEntry[]; from: number; to: number; remaining: number } {
     const p = this.room.require(reader);
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which reads for it at its turns.`);
+    if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
     this.noteReopen();
     const from = this.room.readUpTo[reader] ?? 0;
     const { maxChars, connection } = options;
@@ -521,7 +553,7 @@ export class BoardRoom {
       title: this.room.title || 'Untitled room',
       createdAt: this.room.createdAt,
       restored: this.restored,
-      participantCount: this.room.participants.length,
+      participantCount: this.room.participants.filter((p) => !p.removed).length,
       agentCount: this.agentIds().length,
       entryCount: this.room.entries.length,
       lastAt: last?.at ?? null,
@@ -541,11 +573,12 @@ export class BoardRoom {
 
   /** The next agent in speaking order, after the last one to reply, that has something new for it (see Room.needs). */
   pickNext(): string | null {
-    const order = this.agentIds();
+    // With the removed ones, so the turn after one of them goes to the next in line.
+    const order = this.room.participants.filter((p) => p.agent).map((p) => p.id);
     const start = this.lastSpeaker ? order.indexOf(this.lastSpeaker) + 1 : 0;
     for (let i = 0; i < order.length; i++) {
       const id = order[(start + i) % order.length];
-      if (this.room.needs(id)) return id;
+      if (!this.room.require(id).removed && this.room.needs(id)) return id;
     }
     return null;
   }

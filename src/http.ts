@@ -155,7 +155,7 @@ export function createBoard(deps: BoardDeps) {
     let latest: { at: string; place: SessionView['place'] } = { at: '', place: null };
     for (const { room, number } of rooms.values()) {
       const p = room.placeOf(app, link);
-      if (!p) continue;
+      if (!p || p.removed) continue;
       const at = [p.joinedAt, room.lastReadAt[p.id] ?? '', room.entries.findLast((e) => e.author === p.id)?.at ?? ''].sort()[2];
       if (at > latest.at) latest = { at, place: { number, label: p.label } };
     }
@@ -167,7 +167,7 @@ export function createBoard(deps: BoardDeps) {
       ...c,
       open: c.open.map((o) => ({ ...o, sessions: o.sessions.map((s) => ({ ...s, place: latestPlace(c.app, s.link) })) })),
       rooms: [...rooms.values()]
-        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app))
+        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app && !p.removed))
         .map((b) => ({ id: b.id, number: b.number, title: b.room.title || 'Untitled room' }))
         .sort((a, b) => b.id.localeCompare(a.id)),
     }));
@@ -461,7 +461,7 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit|approve-changes)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit|approve-changes|remove|let-back)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
@@ -471,6 +471,7 @@ export function createBoard(deps: BoardDeps) {
             const link = text(body.session, 64, 'session');
             const app = connections.appOf(link);
             if (!app) throw new HttpError(409, "That session isn't connected any more.");
+            if (b.room.placeOf(app, link)?.removed) throw new HttpError(409, 'You removed that session from this room. Press "Let back in" beside its name.');
             if (b.room.placeOf(app, link)) throw new HttpError(409, 'That session is already in this room.');
             json(res, 201, joined(b, { app, link }));
             broadcastConnections();
@@ -515,6 +516,14 @@ export function createBoard(deps: BoardDeps) {
           break;
         case 'approve-changes':
           b.setApproveChanges(body?.on);
+          break;
+        case 'remove':
+          b.remove(body?.participant);
+          broadcastConnections();
+          break;
+        case 'let-back':
+          b.letBack(body?.participant);
+          broadcastConnections();
           break;
       }
       json(res, 200, b.snapshot());

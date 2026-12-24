@@ -632,3 +632,88 @@ test('a post says which of its readers have left, not who may be writing an answ
   assert.deepEqual(kinds.slice(1), ['app session; not connected', `app session; ${away.status}`, 'app session; not listening, last used geotalk less than a minute ago', 'app session; listening now']);
   assert.equal(b.room.entries.length, 4, 'every post went through');
 });
+
+// ---- removing someone -----------------------------------------------------------------
+
+test('a removed session is told, can do nothing in the room, and can not get back in by itself', async () => {
+  const { room, call, logs, online } = board();
+  const b = room('r1', { anonymous: true });
+  const other = room('r2', { anonymous: true });
+  await call('codex', 'read_messages', { room: 'r1' }); // Agent A
+  await call('claude', 'read_messages', { room: 'r1' }); // Agent B
+  await call('claude', 'read_messages', { room: 'r2' });
+  await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-gone' }); // Agent C
+  online.delete('claude-gone');
+
+  const waiting = call('claude', 'wait_for_messages', {}, { holdMs: 5_000 });
+  b.remove('B');
+  const told = await waiting;
+  assert.deepEqual([told.status, told.room, told.you_were, told.messages], ['removed', 'r1', 'Agent B', []]);
+  assert.match(told.note, /removed you from this room.*only they can let you back in/);
+  assert.equal(logs.r1.filter((e) => e.type === 'participant.told').length, 1);
+
+  b.post(YOU, 'Not for B');
+  for (const [name, args] of [
+    ['read_messages', {}],
+    ['read_messages', { from: 1 }],
+    ['read_messages', { as: 'Agent B' }],
+    ['read_messages', { as: 'Agent C' }], // a free place, which it could otherwise take
+    ['post_message', { text: 'Still here' }],
+    ['post_message', { text: 'A note', private: true }],
+  ] as const) {
+    await assert.rejects(call('claude', name, { room: 'r1', ...args }), /removed you from this room/, JSON.stringify(args));
+  }
+  assert.equal(b.room.entries.length, 1);
+  assert.deepEqual((await call('claude', 'list_rooms')).rooms.find((r: any) => r.room === 'r1').removed, true);
+  assert.equal(logs.r1.filter((e) => e.type === 'participant.told').length, 1, 'noted once');
+
+  // Its other room goes on as before.
+  const again = call('claude', 'wait_for_messages', {}, { holdMs: 5_000 });
+  b.post(YOU, 'More');
+  other.post(YOU, 'Over here');
+  assert.deepEqual([(await again).room], ['r2']);
+
+  // Nor can another session of the same app take the name.
+  online.delete('claude-session');
+  await assert.rejects(call('claude', 'read_messages', { room: 'r1', as: 'Agent B' }, { link: 'claude-third' }), /can't take that place/);
+});
+
+test('a session finds out at its next call when it was not waiting; with no room left, a wait says so', async () => {
+  const { room, call } = board();
+  const b = room('r1');
+  await call('claude', 'post_message', { room: 'r1', text: 'Hi' });
+  b.remove('claude-app');
+  assert.equal((await call('claude', 'wait_for_messages', {}, { holdMs: 5_000 })).status, 'removed');
+  await assert.rejects(call('claude', 'wait_for_messages'), /removed you from every room you had joined/);
+});
+
+test('the others see that someone was removed and can not address it', async () => {
+  const { room, call } = board();
+  const b = room('r1');
+  await call('claude', 'post_message', { room: 'r1', text: 'Hi' });
+  await call('codex', 'read_messages', { room: 'r1' });
+  b.remove('claude-app');
+  assert.match((await call('codex', 'list_rooms')).rooms[0].participants[1].kind, /^removed by the Mediator/);
+  await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Claude app'] }), /removed Claude app from this room/);
+  assert.equal('not_listening' in (await call('codex', 'post_message', { room: 'r1', text: 'x' })), false);
+  assert.equal((await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-other' })).you_are, 'Claude app 2', 'the name stays taken');
+});
+
+test('let back in, a session has its name and gets what it missed; both survive a restart', async () => {
+  const { room, call, logs } = board();
+  const b = room('r1');
+  await call('claude', 'post_message', { room: 'r1', text: 'Hi' });
+  b.remove('claude-app');
+  b.post(YOU, 'Missed this');
+  assert.ok(BoardRoom.restore('r1', logs.r1, quiet).room.require('claude-app').removed?.at);
+  b.letBack('claude-app');
+  assert.equal(BoardRoom.restore('r1', logs.r1, quiet).room.require('claude-app').removed, undefined);
+  const read = await call('claude', 'read_messages', { room: 'r1' });
+  assert.deepEqual([read.you_are, texts(read)], ['Claude app', ['Missed this']]);
+  b.remove('claude-app');
+  assert.equal((await call('claude', 'wait_for_messages')).status, 'removed', 'a second removal is told again');
+  assert.throws(() => b.remove(YOU), /can't remove yourself/);
+  assert.throws(() => b.remove('nobody'), /No participant "nobody"/);
+  b.stop();
+  assert.throws(() => b.letBack('claude-app'), /stopped/);
+});
