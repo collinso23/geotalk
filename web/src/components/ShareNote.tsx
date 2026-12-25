@@ -82,6 +82,7 @@ export function ShareNote({ room, entry: e, drafts, announce }: Props) {
             {what}”:
           </div>
           <pre>{text}</pre>
+          <p className="hint">They are told that these aren’t your words and approve nothing. To approve what the note asks for, write that yourself.</p>
           <div className="buttons">
             <button type="submit" className="primary" aria-disabled={!canPost || draft.sending} aria-describedby={canPost ? undefined : hintId}>
               {draft.sending ? 'Posting…' : 'Post it'}
