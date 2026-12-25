@@ -15,7 +15,7 @@ import { Connections, connectionsLog, linkOf, type AppConnections, type Caller }
 import type { Installer, Setup, Target } from './install.ts';
 import { JsonlLog, readLog } from './log.ts';
 import { RoomNumbers } from './numbers.ts';
-import { LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
+import { isMember, LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
 import { APPS, isApp, isRoom, joined, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
@@ -150,7 +150,7 @@ export function createBoard(deps: BoardDeps) {
     isArchived: (room) => [...archives.values()].some((a) => isRoom(a, room)),
     checkAccess: (app) => connections.checkAccess(app),
     isConnected: (app, link) => connections.isConnected(app, link),
-    isGone: (app, link) => connections.isGone(app, link),
+    graceLeft: () => connections.graceLeft(),
     activity: (app, link) => connections.activity(app, link),
     onChange: (fn) => {
       listeners.add(fn);
@@ -185,7 +185,7 @@ export function createBoard(deps: BoardDeps) {
       ...c,
       sessions: knownSessions(c),
       rooms: [...rooms.values()]
-        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app && !p.removed))
+        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app && isMember(p)))
         .map((b) => ({ id: b.id, number: b.number, title: b.room.title || 'Untitled room' }))
         .sort((a, b) => b.id.localeCompare(a.id)),
     }));
@@ -323,7 +323,10 @@ export function createBoard(deps: BoardDeps) {
     } catch (err) {
       held = false;
       // A cancelled wait isn't a refusal.
-      if (err instanceof RoomError && !gone.signal.aborted) connections.refused(caller, name, err.message, room);
+      if (err instanceof RoomError && !gone.signal.aborted) {
+        const as = body?.args?.as;
+        connections.refused(caller, name, err.message, room, { ...(typeof as === 'string' ? { asked: as.slice(0, 140) } : {}), ...(err.why ? { why: err.why } : {}) });
+      }
       throw err;
     } finally {
       inProgress.delete(gone);
@@ -577,6 +580,7 @@ export function createBoard(deps: BoardDeps) {
     connections,
     /** Call once listening: requests must name this port in their Host header (and Origin, if any). */
     setPort(port: number): void {
+      connections.started();
       allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
       allowedOrigins = new Set([...allowedHosts].map((h) => `http://${h}`));
     },
@@ -586,6 +590,7 @@ export function createBoard(deps: BoardDeps) {
       clearInterval(keepAlive);
       clearInterval(expiry);
       for (const call of inProgress) call.abort(SHUTDOWN);
+      connections.stopped();
       for (const b of rooms.values()) if (b.status === 'running' || b.status === 'pausing') b.stop();
       for (const res of clients) res.end();
       clients.clear();

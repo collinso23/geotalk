@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api, errorText } from '../api.ts';
+import { membersOf } from '../format.ts';
 import type { RoomSnapshot } from '../types.ts';
 
 interface Props {
@@ -19,7 +20,7 @@ export function ChangesSwitch({ room, announce, onUpdate }: Props) {
   const stopped = room.status === 'stopped';
   // One with "to" is about something else (see Entry.notice).
   const notice = room.entries.findLast((e) => e.notice && !e.to);
-  const unseen = notice ? room.participants.filter((p) => p.via === 'app' && !p.removed && p.readUpTo < notice.seq).map((p) => p.label) : [];
+  const unseen = notice ? membersOf(room).filter((p) => p.via === 'app' && p.readUpTo < notice.seq).map((p) => p.label) : [];
 
   async function set(next: boolean) {
     if (busy || stopped) return;

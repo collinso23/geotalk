@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText } from './api.ts';
+import { membersOf } from './format.ts';
 import { ArchiveView } from './components/ArchiveView.tsx';
 import { ConnectionsView } from './components/ConnectionsView.tsx';
 import { NewRoomForm } from './components/NewRoomForm.tsx';
@@ -149,7 +150,7 @@ export function App() {
           <RoomList summaries={Object.values(summaries)} selected={selected} onSelect={select} />
         </Panel>
 
-        <Panel id="people" title={room ? `Participants (${room.participants.filter((p) => !p.removed).length})` : 'Participants'} contentKey={room?.id}>
+        <Panel id="people" title={room ? `Participants (${membersOf(room).length})` : 'Participants'} contentKey={room?.id}>
           {room && boot ? (
             <Participants room={room} boot={boot} apps={apps ?? []} announce={announce} onUpdate={putRoom} />
           ) : (

@@ -380,13 +380,51 @@ test('you can add a connected session to a room, and the page can tell which one
 
     // Asking for a place in use: refused as always, and only you see that someone asked.
     const asked = await tool('read_messages', { room: 2, as: 'Agent A' }, { session: undefined, connection: 'conn-99999' });
-    assert.deepEqual([asked.status, asked.body], [409, { error: "You can't take that place." }]);
+    assert.equal(asked.status, 409);
+    assert.match(asked.body.error, /^Geotalk has just started/, 'you see it in the first minute too');
     const people = (await s.call('GET', `/api/rooms/${two}`)).body.participants;
     assert.deepEqual(people.map((p: any) => p.askedFor?.who ?? null), [null, 'claude', null]);
 
     await s.call('POST', '/api/connections/bye', { connection: 'conn-12345' });
     const closed = (await s.call('GET', '/api/connections')).body.apps[0].sessions.find((x: any) => x.link === 'session-abc');
     assert.deepEqual([closed.connected, closed.places.length, typeof closed.lastUsedAt], [false, 2, 'string'], 'a closed session is still known by its places');
+  } finally {
+    await s.close();
+  }
+});
+
+test('the log has the real reason a place was refused, and the agent does not; starts and stops are logged too', async () => {
+  const runs = tempRuns();
+  let ahead = 0;
+  const now = () => Date.now() + ahead;
+  let s = await startBoard(runs, { now });
+  const lines = () => readFileSync(join(runs, 'board', 'connections.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  try {
+    await s.call('POST', '/api/rooms', {});
+    const as = (app: string, session: string, args: object = {}) => s.call('POST', '/api/tools/read_messages', { as: app, connection: `conn-${session}`, session, args: { room: 1, ...args } });
+    await as('claude', 'session-1'); // Agent A
+    await as('codex', 'session-2'); // Agent B
+    const early = await as('claude', 'session-3', { as: 'Agent A' });
+    assert.match(early.body.error, /^Geotalk has just started\. Ask again in \d+ seconds\.$/);
+    ahead = 60_000;
+    await as('claude', 'session-1');
+    for (const name of ['Agent A', 'Agent B', 'Agent Q', 'Mediator']) {
+      assert.deepEqual((await as('claude', 'session-3', { as: name })).body, { error: "You can't take that place." });
+    }
+    const refused = lines().filter((l) => l.type === 'tool.refused');
+    assert.deepEqual(refused.map((l) => [l.asked, l.why]), [
+      ['Agent A', 'geotalk had just started'],
+      ['Agent A', 'its session is still open'],
+      ['Agent B', 'it belongs to another app'],
+      ['Agent Q', 'nobody has that name'],
+      ['Mediator', "not an app session's place"],
+    ]);
+    assert.equal(refused[1].reason, "You can't take that place.");
+    await s.close();
+    s = await startBoard(runs, { now });
+    const runsSeen = lines().filter((l) => l.type.startsWith('server.'));
+    assert.deepEqual(runsSeen.map((l) => l.type), ['server.started', 'server.stopped', 'server.started']);
+    assert.deepEqual([runsSeen[0].run === runsSeen[1].run, runsSeen[1].run === runsSeen[2].run], [true, false]);
   } finally {
     await s.close();
   }

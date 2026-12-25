@@ -220,7 +220,8 @@ test('a session keeps its place: after a geotalk restart, after an app restart, 
     assert.equal((await you(await helper('codex'), {}, thread)).data.you_are, 'Agent C');
     const back = await helper('claude');
     const early = await you(back, { as: 'Agent B' });
-    assert.deepEqual([early.isError, early.text], [true, "You can't take that place."], 'too soon after the start');
+    assert.equal(early.isError, true);
+    assert.match(early.text, /^Geotalk has just started\. Ask again in \d+ seconds\.$/, 'too soon after the start');
     ahead = 61_000;
     await s.call('POST', '/api/connections/hello', { connection: 'keeps-the-clock', as: 'claude' });
     assert.equal((await you(back, { as: 'Agent B' })).data.you_are, 'Agent B');

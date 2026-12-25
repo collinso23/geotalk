@@ -4,7 +4,7 @@
 // when the server isn't running.
 
 import type { BoardRoom } from './board.ts';
-import { ANONYMOUS_NOTE, MAX_TEXT, REMOVED_NOTE, RoomError, YOU, type Entry, type Participant, type PlaceNews, type ReadEntry } from './room.ts';
+import { ANONYMOUS_NOTE, isMember, MAX_TEXT, REMOVED_NOTE, RoomError, YOU, type Entry, type Participant, type PlaceNews, type ReadEntry } from './room.ts';
 import { foldName } from './text.ts';
 
 /** The apps that can connect. The tools act as one of these, never as you. */
@@ -206,8 +206,8 @@ export interface ToolContext {
   checkAccess(app: AppKind): void;
   /** Whether an app's session is open now, by its link (see Participant.link). */
   isConnected(app: AppKind, link: string | undefined): boolean;
-  /** Whether it is surely gone, so another session may take its place. */
-  isGone(app: AppKind, link: string | undefined): boolean;
+  /** How many ms are left of the first minute after a start, when an open session may not have said hello yet. */
+  graceLeft(): number;
   /** What an app's session is doing, by its link. */
   activity(app: AppKind, link: string | undefined): Activity;
   /** Calls `fn` after any room or switch changes. Returns the way to stop. */
@@ -291,27 +291,43 @@ export function joined(b: BoardRoom, { app, link }: Caller): Participant {
 
 /**
  * Gives a session the place it had before geotalk lost track of it. Every
- * refusal has the same words: the reason could say what someone else is.
+ * refusal has the same words: the reason could say what someone else is. Only
+ * the log gets it.
  */
-function takeBack(b: BoardRoom, name: string, { app, link }: Caller, ctx: ToolContext): Participant {
-  checkIn(b, b.room.placeOf(app, link)); // or a removed session could come back as someone else
+function takeBack(b: BoardRoom, name: string, { app, link, connection }: Caller & Pick<ToolCall, 'connection'>, ctx: ToolContext): Participant {
+  const own = b.room.placeOf(app, link);
+  checkIn(b, own); // or a removed session could come back as someone else
   const p = b.room.named(name);
-  if (p && p === b.room.placeOf(app, link)) return p;
-  if (!p || p.via !== 'app' || p.who !== app || p.parent || p.removed || !ctx.isGone(app, p.link)) {
-    // You see on the page that someone asked for a place in use. The asker isn't told.
-    if (p?.via === 'app' && !p.parent && !p.removed && ctx.isConnected(p.who as AppKind, p.link)) b.noteAsked(p.id, app);
-    throw new RoomError('conflict', "You can't take that place.");
-  }
-  // A session that joined as someone new before asking leaves that place behind.
-  b.relink(p.id, link);
+  if (p && p === own) return p;
+  const why = whyNot(p, own, app, ctx);
+  // You see on the page that someone asked for a place in use. The asker isn't told.
+  if (p?.via === 'app' && !p.parent && isMember(p) && ctx.isConnected(p.who as AppKind, p.link)) b.noteAsked(p.id, app);
+  // The same for every name, also one that nobody has, so it says nothing about anyone.
+  const left = ctx.graceLeft();
+  if (left > 0) throw new RoomError('conflict', `Geotalk has just started. Ask again in ${Math.ceil(left / 1000)} seconds.`, 'geotalk had just started');
+  if (!p || why) throw new RoomError('conflict', "You can't take that place.", why);
+  // A session that joined as someone new before asking leaves that place, which is then retired.
+  b.relink(p.id, link, connection);
   return p;
+}
+
+/** Why a session can't have the place `p`, if it can't. `own` is the place it has now. */
+function whyNot(p: Participant | undefined, own: Participant | undefined, app: AppKind, ctx: ToolContext): string | undefined {
+  if (!p) return 'nobody has that name';
+  if (p.via !== 'app' || p.parent) return "not an app session's place";
+  if (p.who !== app) return 'it belongs to another app';
+  if (p.removed) return 'you removed it from the room';
+  // The session that left it may go back.
+  if (p.retired && p.retired.by !== own?.id) return 'its session left it for another place';
+  if (ctx.isConnected(app, p.link)) return 'its session is still open';
+  return undefined;
 }
 
 function findParticipant(b: BoardRoom, name: string): Participant {
   if (['you', 'user', 'mediator'].includes(foldName(name))) return b.room.require(YOU);
   const found = b.room.named(name);
   if (found) return found;
-  throw new RoomError('missing', `Nobody called "${name}" is in this room. In it: ${b.room.participants.filter((p) => !p.removed).map((p) => p.label).join(', ')}.`);
+  throw new RoomError('missing', `Nobody called "${name}" is in this room. In it: ${b.room.participants.filter(isMember).map((p) => p.label).join(', ')}.`);
 }
 
 // ---- results ----------------------------------------------------------------
@@ -328,14 +344,14 @@ function statusOf(p: Participant, ctx: ToolContext): string {
 function roomStatus(b: BoardRoom, me: Participant, ctx: ToolContext) {
   return {
     app_posts_left: b.appPostsLeft(),
-    participants: b.room.participants.filter((p) => p !== me && p.id !== YOU && !p.removed).map((p) => ({ name: p.label, status: statusOf(p, ctx) })),
+    participants: b.room.participants.filter((p) => p !== me && p.id !== YOU && isMember(p)).map((p) => ({ name: p.label, status: statusOf(p, ctx) })),
   };
 }
 
 /** The sessions a post is for that are away, as far as geotalk can tell. */
 function notListening(b: BoardRoom, author: Participant, entry: Entry, ctx: ToolContext): { name: string; status: string }[] {
   return b.room.participants
-    .filter((p) => p.via === 'app' && !p.removed && p !== author && (!entry.to || entry.to.includes(p.id)))
+    .filter((p) => p.via === 'app' && isMember(p) && p !== author && (!entry.to || entry.to.includes(p.id)))
     .map((p) => ({ name: p.label, status: statusOf(p, ctx) }))
     .filter((p) => p.status === 'away');
 }
@@ -371,7 +387,7 @@ function listRooms({ app, link }: Caller, ctx: ToolContext): Record<string, unkn
       waiting_for_you: b.room.needs(me.id),
       last_activity: activity(b),
       app_posts_left: b.appPostsLeft(),
-      participants: b.room.participants.filter((p) => p !== me).map((p) => listed(b, p, ctx)),
+      participants: b.room.participants.filter((p) => p !== me && !p.retired).map((p) => listed(b, p, ctx)),
     };
   });
   return {

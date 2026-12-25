@@ -79,15 +79,37 @@ test('a session id outlives its connection, and the log says whether there was o
   assert.equal(c.isConnected('codex', S), false);
   assert.equal(app('claude').open[0].sessions[0].lastTool, 'list_rooms', 'it is the same session');
   clock.ms += EXPIRE_MS;
-  assert.equal(c.isGone('claude', S), false);
+  assert.equal(c.isConnected('claude', S), true);
   c.bye('22222222-bbbb');
-  assert.equal(c.isGone('claude', S), true);
-  assert.equal(c.isGone('claude', undefined), true, 'a place that never had a session');
+  assert.equal(c.isConnected('claude', S), false);
+  assert.equal(c.isConnected('claude', undefined), false, 'a place that never had a session');
 
   const again = make(file);
-  assert.equal(again.c.isGone('claude', S), false, 'in the first minute nobody is surely gone');
+  assert.equal(again.c.graceLeft(), EXPIRE_MS, 'in the first minute nobody is surely gone');
+  again.clock.ms += EXPIRE_MS - 1;
+  assert.equal(again.c.graceLeft(), 1);
+  again.clock.ms += 5;
+  assert.equal(again.c.graceLeft(), 0);
   again.c.hello({ ...claude, connection: '33333333-cccc' }, [S]);
   assert.equal(again.app('claude').open[0].sessions[0].lastTool, 'list_rooms', 'that it has used geotalk survives a restart');
+});
+
+test('the log says when the server starts and stops, and which stop belongs to which start', () => {
+  const { c, file } = make();
+  c.stopped();
+  assert.deepEqual(types(file), [], 'a server that never started has nothing to stop');
+  c.started();
+  c.started();
+  c.hello(claude);
+  c.stopped();
+  c.stopped();
+  const crashed = make(file).c;
+  crashed.started();
+  make(file).c.started();
+  const lines = connectionsLog(file).events.filter((e) => e.type.startsWith('server.'));
+  assert.deepEqual(lines.map((e) => e.type), ['server.started', 'server.stopped', 'server.started', 'server.started'], 'each once; no stop is made up for the one that ended without');
+  assert.equal(lines[0].run, lines[1].run);
+  assert.equal(new Set(lines.map((e) => e.run)).size, 3);
 });
 
 test('the switch and the last activity survive a restart', () => {

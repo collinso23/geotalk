@@ -35,7 +35,7 @@ function board() {
       if (off.has(app)) throw new RoomError('conflict', 'switched off');
     },
     isConnected: (_app, link) => link !== undefined && online.has(link),
-    isGone: (_app, link) => settled.yes && !(link !== undefined && online.has(link)),
+    graceLeft: () => (settled.yes ? 0 : 41_200),
     activity: (_app, link) => doing[link ?? ''] ?? { listening: false, idleMs: 0 },
     onChange: (fn) => {
       listeners.add(fn);
@@ -417,21 +417,103 @@ test('a place can be taken back only by its own app, when its session is gone; e
   await refused('', 'no name');
   online.delete('claude-session');
   settled.yes = false;
-  await refused('Agent B', 'the first minute');
-  await refused('Agent D', 'the first minute, for any place');
+  for (const as of ['Agent B', 'Agent C', 'Agent D', 'Agent X', 'Mediator']) {
+    await assert.rejects(take(as), { message: 'Geotalk has just started. Ask again in 42 seconds.', code: 'conflict' }, `the first minute: the same for ${as}`);
+  }
   settled.yes = true;
   assert.equal(b.room.participants.length, 5, 'a refusal joins nothing');
 
   assert.equal((await take('agent b')).you_are, 'Agent B');
   assert.equal((await take('Agent B')).you_are, 'Agent B', 'asking for your own place is fine');
   assert.equal((await call('claude', 'read_messages', { room: 'r1' })).you_are, 'Agent E', 'the old session, back after all, is someone new');
-  // A session that already has a place moves, and leaves the other one free.
+  // A session that already has a place moves, and the one it leaves is retired: nobody else gets it.
   assert.equal((await take('Agent D')).you_are, 'Agent D');
-  assert.equal((await take('Agent B', 'claude-third')).you_are, 'Agent B');
+  await assert.rejects(take('Agent B', 'claude-third'), { message: "You can't take that place." });
   const places = (r: BoardRoom) => r.room.participants.map((p) => [p.id, p.link]);
-  assert.deepEqual(places(b), [['you', undefined], ['A', undefined], ['B', 'claude-third'], ['C', 'codex-session'], ['D', 'claude-new'], ['E', 'claude-session']]);
+  assert.deepEqual(places(b), [['you', undefined], ['A', undefined], ['B', undefined], ['C', 'codex-session'], ['D', 'claude-new'], ['E', 'claude-session']]);
   const back = BoardRoom.restore('r1', logs.r1, { log: { write() {} }, onChange() {}, makeAgent: () => new FakeAgent('x') });
   assert.deepEqual(places(back), places(b), 'the log rebuilds who has which place');
+});
+
+/** What happened in room 22: a session comes back with a new id, joins as someone new, then asks for its old name. */
+async function comeBack(anonymous = true) {
+  const t = board();
+  const b = t.room('r1', { anonymous });
+  await t.call('claude', 'post_message', { room: 'r1', text: 'Before' }); // Agent A
+  await t.call('codex', 'read_messages', { room: 'r1' }); // Agent B
+  t.online.delete('claude-session');
+  const NEW = { link: 'claude-new', connection: 'conn-new' };
+  await t.call('claude', 'read_messages', { room: 'r1' }, NEW); // Agent C
+  await t.call('claude', 'post_message', { room: 'r1', text: 'As C' }, NEW);
+  await t.call('claude', 'read_messages', { room: 'r1', as: anonymous ? 'Agent A' : 'Claude app' }, NEW);
+  return { ...t, b, NEW };
+}
+const nobody = { log: { write() {} }, onChange() {}, makeAgent: () => new FakeAgent('x') };
+
+test('a place its session left is retired: no agent sees it, nobody can use it, and its messages stay', async () => {
+  const { b, call, logs, online } = await comeBack();
+  const retired = (r: BoardRoom) => r.room.participants.filter((p) => p.retired).map((p) => [p.id, p.retired!.by, p.link]);
+  assert.deepEqual(retired(b), [['C', 'A', undefined]]);
+  assert.deepEqual(retired(BoardRoom.restore('r1', logs.r1, nobody)), [['C', 'A', undefined]]);
+
+  const seen = [
+    await call('codex', 'list_rooms'),
+    await call('codex', 'wait_for_messages', {}, { holdMs: 5 }),
+    await call('codex', 'wait_for_messages', {}, { holdMs: 5 }),
+    await call('codex', 'post_message', { room: 'r1', text: 'Who is here?' }),
+    await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-new' }),
+  ];
+  assert.deepEqual(seen[0].rooms[0].participants.map((p: any) => p.name), ['Mediator', 'Agent A']);
+  assert.equal(seen[1].messages.at(-1).sender, 'Agent C', 'what it wrote keeps its name');
+  assert.deepEqual(seen[2].rooms[0].participants.map((p: any) => p.name), ['Agent A']);
+  for (const r of [seen[0], seen[2], seen[3], seen[4]]) assert.doesNotMatch(JSON.stringify(r), /Agent C/);
+  await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Agent X'] }), { message: 'Nobody called "Agent X" is in this room. In it: Mediator, Agent A, Agent B.' });
+  await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Agent C'] }), { message: 'Agent C is no longer in this room. Leave that name out of "to".' });
+
+  // Not by the page's own routes either.
+  assert.throws(() => b.post('C', 'x'), /Agent C is no longer in this room/);
+  assert.throws(() => b.readAs('C'), /no longer in this room/);
+  assert.throws(() => b.remove('C'), /no longer in this room/);
+  assert.throws(() => b.join({ who: 'codex', via: 'app', parent: 'C' }), /no longer in this room/);
+  b.letBack('C');
+  assert.ok(b.room.require('C').retired, 'only what you removed can be let back in');
+  await assert.rejects(call('claude', 'read_messages', { room: 'r1', as: 'Agent C' }, { link: 'claude-third' }), { message: "You can't take that place." });
+  assert.equal(b.summary().participantCount, 3);
+  b.setAppPostLimit(3);
+  assert.equal(b.appPostsLeft(), 0, 'its posts still count');
+  online.delete('claude-new');
+  assert.equal((await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-4' })).you_are, 'Agent D', 'its letter is not given out again');
+});
+
+test('going back to the place it left undoes a move, and frees the place it had taken', async () => {
+  const { b, call, logs, NEW, online } = await comeBack();
+  assert.equal((await call('claude', 'read_messages', { room: 'r1', as: 'Agent C' }, NEW)).you_are, 'Agent C');
+  const places = (r: BoardRoom) => r.room.participants.slice(1).map((p) => [p.id, p.link, p.retired?.by]);
+  const want = [['A', undefined, undefined], ['B', 'codex-session', undefined], ['C', 'claude-new', undefined]];
+  assert.deepEqual(places(b), want);
+  assert.deepEqual(logs.r1.filter((e) => e.type === 'participant.linked').map((e) => [e.participant, e.left, e.outcome]), [['A', 'C', 'retired'], ['C', 'A', 'freed']]);
+  assert.deepEqual(places(BoardRoom.restore('r1', logs.r1, nobody)), want);
+  online.add('claude-session');
+  assert.equal((await call('claude', 'read_messages', { room: 'r1', as: 'Agent A' })).you_are, 'Agent A', 'its own session can still have it');
+});
+
+test('the log says who had a place and which one was left; a room from before that comes out the same', async () => {
+  for (const anonymous of [true, false]) {
+    const { b, logs } = await comeBack(anonymous);
+    const [mine, , extra] = b.room.participants.slice(1).map((p) => p.id);
+    const { at: _at, ...line } = logs.r1.find((e) => e.type === 'participant.linked')!;
+    assert.deepEqual(line, { type: 'participant.linked', participant: mine, link: 'claude-new', from: 'claude-session', left: extra, outcome: 'retired', connection: 'conn-new' });
+    const old = logs.r1.map(({ from: _from, left: _left, outcome: _outcome, connection: _connection, ...e }) => e as LoggedEvent);
+    assert.deepEqual(BoardRoom.restore('r1', old, nobody).room.participants.find((p) => p.retired)?.id, extra);
+  }
+  // A place that lost its session some other way is not taken for one that was left.
+  const { room, call, online } = board();
+  const b = room('r1', { anonymous: true });
+  await call('claude', 'read_messages', { room: 'r1' });
+  b.join({ who: 'claude', via: 'app' }); // by hand: never had a session
+  online.delete('claude-session');
+  await call('claude', 'read_messages', { room: 'r1', as: 'Agent A' }, OTHER);
+  assert.deepEqual(b.room.participants.filter((p) => p.retired), []);
 });
 
 test('everyone takes names from one row of letters, whoever joins first', async () => {

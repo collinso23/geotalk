@@ -16,7 +16,10 @@ import {
   checkText,
   checkTitle,
   firstChars,
-  LOG_FORMAT, REMOVED_NOTE,
+  isMember,
+  LOG_FORMAT,
+  REMOVED_NOTE,
+  retiredNote,
   Room,
   RoomError,
   YOU,
@@ -313,6 +316,7 @@ export class BoardRoom {
     const p = this.room.require(id);
     if (p.id === YOU) throw new RoomError('invalid', "You can't remove yourself.");
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
     if (p.removed) return;
     this.noteReopen();
     this.room.remove(p.id);
@@ -345,9 +349,9 @@ export class BoardRoom {
   }
 
   /** Gives a place back to its session (see Room.relink). */
-  relink(id: string, link: string): void {
+  relink(id: string, link: string, connection?: string): void {
     this.noteReopen();
-    this.room.relink(id, link);
+    this.room.relink(id, link, connection);
     this.asked.delete(id);
     this.changed();
   }
@@ -369,6 +373,7 @@ export class BoardRoom {
     const p = this.room.require(author);
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which posts its replies at its turns.`);
     if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
+    if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
     if (author === YOU && !YOU_MAY_POST.includes(this.status)) {
       throw new RoomError('conflict', this.status === 'pausing' ? 'Wait for the pause to take effect, then post.' : 'Pause the room before posting.');
@@ -391,8 +396,8 @@ export class BoardRoom {
     if (!Array.isArray(to) || to.length === 0) throw new RoomError('invalid', '"to" must be a list of participants.');
     if (visibility === 'private') throw new RoomError('invalid', "A private entry can't be addressed to anyone: nobody else in the room sees it.");
     const ids = [...new Set(to.map((id) => this.room.require(id).id))];
-    const gone = ids.map((id) => this.room.require(id)).find((p) => p.removed);
-    if (gone) throw new RoomError('conflict', `The Mediator removed ${gone.label} from this room. Leave that name out of "to".`);
+    const gone = ids.map((id) => this.room.require(id)).find((p) => !isMember(p));
+    if (gone) throw new RoomError('conflict', `${gone.removed ? `The Mediator removed ${gone.label} from this room.` : retiredNote(gone.label)} Leave that name out of "to".`);
     if (ids.includes(author)) throw new RoomError('invalid', "A post can't be addressed to its own author.");
     return ids;
   }
@@ -445,6 +450,7 @@ export class BoardRoom {
     const p = this.room.require(reader);
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which reads for it at its turns.`);
     if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
+    if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
     this.noteReopen();
     const from = this.room.readUpTo[reader] ?? 0;
     const { maxChars, connection } = options;
@@ -577,7 +583,7 @@ export class BoardRoom {
       title: this.room.title || 'Untitled room',
       createdAt: this.room.createdAt,
       restored: this.restored,
-      participantCount: this.room.participants.filter((p) => !p.removed).length,
+      participantCount: this.room.participants.filter(isMember).length,
       agentCount: this.agentIds().length,
       entryCount: this.room.entries.length,
       lastAt: last?.at ?? null,

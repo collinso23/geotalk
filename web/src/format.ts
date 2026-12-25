@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { Observed } from '../../src/room.ts';
+import { isMember } from '../../src/room.ts';
 import { doing, type Doing } from '../../src/tools.ts';
 import type { AppState, KnownSession, ParticipantView, RoomSnapshot } from './types.ts';
 
@@ -50,6 +51,9 @@ export function sessionDoing(s: KnownSession | undefined, now: number): Doing {
   // The clock ticks every few seconds, so a use can be a little newer than it.
   return doing(s.connected, { listening: s.listening, ...(s.lastUsedAt ? { idleMs: Math.max(0, now - Date.parse(s.lastUsedAt)) } : {}) });
 }
+
+/** Those in the room now: not the ones you removed, nor places their session left. */
+export const membersOf = (room: RoomSnapshot): ParticipantView[] => room.participants.filter(isMember);
 
 export function labelOf(room: RoomSnapshot, id: string): string {
   return room.participants.find((p) => p.id === id)?.label ?? id;

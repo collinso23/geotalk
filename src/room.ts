@@ -96,7 +96,20 @@ export interface Participant {
    * had a result that says so.
    */
   removed?: { at: string; told?: true };
+  /**
+   * Its session left it for the place `by`, which it had before (see
+   * Room.relink). Nobody is behind it any more: its name and its messages stay,
+   * but agents don't see it among the others and nobody can use it. Only the
+   * session that left it can go back.
+   */
+  retired?: { at: string; by: string };
 }
+
+/** Whether someone is in the room now: not removed by you, and not a place its session left. */
+export const isMember = (p: Pick<Participant, 'removed' | 'retired'>): boolean => !p.removed && !p.retired;
+
+/** What anyone is told who tries to use a place that was left. */
+export const retiredNote = (label: string): string => `${label} is no longer in this room.`;
 
 export interface Entry {
   seq: number;
@@ -162,10 +175,13 @@ export interface JoinSpec {
 /** invalid → 400, missing → 404, conflict → 409 at the HTTP layer. */
 export class RoomError extends Error {
   readonly code: 'invalid' | 'missing' | 'conflict';
-  constructor(code: 'invalid' | 'missing' | 'conflict', message: string) {
+  /** The real reason, for the log only, where the message must not give it. */
+  readonly why?: string;
+  constructor(code: 'invalid' | 'missing' | 'conflict', message: string, why?: string) {
     super(message);
     this.name = 'RoomError';
     this.code = code;
+    if (why) this.why = why;
   }
 }
 
@@ -317,6 +333,7 @@ export class Room {
     if (own.length > 60) throw new RoomError('invalid', 'The label is too long (max 60 characters).');
     const parent = spec.parent === undefined || spec.parent === '' ? undefined : this.require(spec.parent);
     if (parent?.removed) throw new RoomError('conflict', `${parent.label} was removed from this room.`);
+    if (parent?.retired) throw new RoomError('conflict', retiredNote(parent.label));
     const id = this.resolveId({ ...spec, label: own, parent: parent?.id });
     let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent || (this.anonymous && id !== YOU) ? `Agent ${id}` : id);
     if (parent) label = `${parent.label} › ${label}`;
@@ -359,18 +376,34 @@ export class Room {
     this.log.write('participant.told', { participant: id });
   }
 
-  /** Gives a place to a session that came back for it. A session has one place per room, so it leaves any other. */
-  relink(id: string, link: string): void {
+  /**
+   * Gives a place to a session that came back for it. A session has one place
+   * per room, so it leaves any other. The log line says which session had the
+   * place before (`from`), which place this one left (`left`), and what became
+   * of that place (`outcome`): retired, or freed when this undoes a move.
+   */
+  relink(id: string, link: string, connection?: string): void {
     const p = this.require(id);
-    this.setLink(p, link);
-    this.log.write('participant.linked', { participant: id, link });
+    const from = p.link;
+    const left = this.setLink(p, link, new Date().toISOString());
+    this.log.write('participant.linked', { participant: id, link, ...(from ? { from } : {}), ...(left ? { left: left.id, outcome: left.retired ? 'retired' : 'freed' } : {}), ...(connection ? { connection } : {}) });
   }
 
-  private setLink(p: Participant, link: string): void {
+  /**
+   * Also how a log is replayed, so rooms from before places were retired come
+   * out the same. Returns the place the session left, if it had one.
+   */
+  private setLink(p: Participant, link: string, at: string): Participant | undefined {
     const other = this.placeOf(p.who, link);
-    if (other) delete other.link;
+    if (other && other !== p) {
+      delete other.link;
+      // Going back undoes a move: the place it had taken is free again, for the session it belongs to.
+      if (p.retired?.by !== other.id) other.retired = { at, by: p.id };
+    }
+    delete p.retired;
     p.link = link;
     this.news[p.id] = 'taken';
+    return other === p ? undefined : other;
   }
 
   /** Adds an entry. Text checks for posts from outside are in checkText; agent replies are kept exactly as received. */
@@ -516,7 +549,7 @@ export class Room {
       case 'participant.linked': {
         const p = typeof e.participant === 'string' ? this.participant(e.participant) : undefined;
         if (!p || typeof e.link !== 'string') return false;
-        this.setLink(p, e.link);
+        this.setLink(p, e.link, String(e.at ?? ''));
         return true;
       }
       case 'participant.removed':

@@ -7,9 +7,11 @@
 // Codex names the session only with each tool call. A session's link is its own
 // id, or its connection's id when the app doesn't give one.
 //
-// Openings, closings, tool calls (also refused ones) and switch changes go to
-// their own append-only log, and the switches are rebuilt from it at startup. Hellos aren't logged.
+// Openings, closings, tool calls (also refused ones), switch changes and the
+// server's own starts and stops go to their own append-only log, and the
+// switches are rebuilt from it at startup. Hellos aren't logged.
 
+import { randomUUID } from 'node:crypto';
 import { openLog } from './log.ts';
 import { RoomError, type EventLog, type LoggedEvent } from './room.ts';
 import { APPS, APP_LABEL, isApp, isSessionId, type Activity, type AppKind } from './tools.ts';
@@ -73,6 +75,9 @@ export class Connections {
   private readonly changed: () => void;
   private readonly now: () => number;
   private readonly startedAt: number;
+  /** Names this run of the server in the log, from its start to its stop. */
+  private readonly run = randomUUID().slice(0, 8);
+  private running = false;
 
   constructor(options: { log: EventLog; events?: LoggedEvent[]; onChange?: () => void; now?: () => number }) {
     this.log = options.log;
@@ -95,6 +100,23 @@ export class Connections {
 
   private stamp(): string {
     return new Date(this.now()).toISOString();
+  }
+
+  /**
+   * The server takes requests from now on. Every session then opens again, so
+   * without this line a restart looks like many new sessions.
+   */
+  started(): void {
+    if (this.running) return;
+    this.running = true;
+    this.log.write('server.started', { run: this.run, pid: process.pid });
+  }
+
+  /** The server is stopping. A start with no stop before it means only that no clean stop was recorded. */
+  stopped(): void {
+    if (!this.running) return;
+    this.running = false;
+    this.log.write('server.stopped', { run: this.run });
   }
 
   /**
@@ -167,9 +189,13 @@ export class Connections {
     this.changed();
   }
 
-  /** Notes that a call was refused, and why. Its `called` line comes first. The text of a post is never logged here. */
-  refused(c: Caller, tool: string, reason: string, room?: string): void {
-    this.log.write('tool.refused', { app: c.app, tool, ...(room ? { room } : {}), reason, connection: c.connection, ...(c.session ? { session: c.session } : {}) });
+  /**
+   * Notes that a call was refused: the words the agent got (`reason`), and in
+   * `more` the place it asked for and the real reason, if those words leave it
+   * out. Its `called` line comes first. The text of a post is never logged here.
+   */
+  refused(c: Caller, tool: string, reason: string, room?: string, more: { asked?: string; why?: string } = {}): void {
+    this.log.write('tool.refused', { app: c.app, tool, ...(room ? { room } : {}), reason, ...more, connection: c.connection, ...(c.session ? { session: c.session } : {}) });
   }
 
   /** Requests of waits in progress, and the pause between two of them. */
@@ -224,9 +250,9 @@ export class Connections {
     return link !== undefined && [...this.open.values()].some((c) => c.app === app && (c.id === link || c.sessions.some((s) => s.link === link)));
   }
 
-  /** Whether this session is surely gone. In the first minute after a start, sessions may not have said hello yet. */
-  isGone(app: AppKind, link: string | undefined): boolean {
-    return this.now() - this.startedAt >= EXPIRE_MS && !this.isConnected(app, link);
+  /** How many ms are left of the first minute after a start, when an open session may not have said hello yet. */
+  graceLeft(): number {
+    return Math.max(0, this.startedAt + EXPIRE_MS - this.now());
   }
 
   /** Records something else you did about the connections, e.g. pressing Connect. */

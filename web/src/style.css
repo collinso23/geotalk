@@ -314,6 +314,7 @@ code { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-w
 .person .who { font-weight: 700; color: var(--slot, var(--ink)); }
 .person .marker { margin-left: auto; }
 .person.removed .who { font-weight: 400; text-decoration: line-through; color: var(--muted); }
+.person.retired .who { font-weight: 400; color: var(--muted); }
 .person .error, .person .which, .person .asked { flex-basis: 100%; margin: 0; }
 .person .asked { color: var(--warn); font-size: 12px; }
 .participants .extras { margin: 10px 0 0; }

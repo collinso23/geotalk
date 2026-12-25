@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
-import { colorOf, fmtTime, fmtWhen, labelOf, sessionDoing, sessionOf, useNow, VIA_TEXT } from '../format.ts';
+import { colorOf, fmtTime, fmtWhen, labelOf, membersOf, sessionDoing, sessionOf, useNow, VIA_TEXT } from '../format.ts';
 import { ModelPicker } from './ModelPicker.tsx';
 import type { AppState, Boot, KnownSession, Participant, ParticipantView, RoomSnapshot } from '../types.ts';
 
@@ -21,10 +21,11 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
     const s = sessionOf(apps, p);
     return `${appName(p.who)} · ${sessionDoing(s, now)}${s && !s.connected ? ' (session closed)' : ''}`;
   };
+  const left = room.participants.filter((p) => p.retired);
   return (
     <div className="participants">
       <ul>
-        {room.participants.map((p) => (
+        {room.participants.filter((p) => !p.retired).map((p) => (
           <li key={p.id} className={`person person-${colorOf(room, p.id)}${p.removed ? ' removed' : ''}`}>
             <span className="who">{p.label}</span>
             <span className="hint">
@@ -51,6 +52,20 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
           </li>
         ))}
       </ul>
+      {left.length > 0 && (
+        <details className="extras">
+          <summary>Left behind ({left.length})</summary>
+          <p className="hint">Places whose session took back an earlier name. Agents don’t see them, and only the session that left one can go back to it. Their messages stay.</p>
+          <ul>
+            {left.map((p) => (
+              <li key={p.id} className="person retired">
+                <span className="who">{p.label}</span>
+                <span className="hint">now {labelOf(room, p.retired!.by)}, since {fmtWhen(p.retired!.at)}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {room.status !== 'stopped' && (
         <details className="extras">
           <summary>Add participant</summary>
@@ -265,8 +280,8 @@ function JoinForm({ room, boot, apps, announce, onUpdate }: Props) {
               Under (subagent of)
               <select value={parent} onChange={(e) => setParent(e.target.value)}>
                 <option value="">Nobody</option>
-                {room.participants
-                  .filter((p) => p.id !== 'you' && !p.removed)
+                {membersOf(room)
+                  .filter((p) => p.id !== 'you')
                   .map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}

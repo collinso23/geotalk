@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
-import { sessionDoing, sessionOf, useNow } from '../format.ts';
+import { membersOf, sessionDoing, sessionOf, useNow } from '../format.ts';
 import type { AppState, Entry, ParticipantView, RoomSnapshot } from '../types.ts';
 
 const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
@@ -37,7 +37,7 @@ export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: Ap
   /** Who the post is for; nobody means everyone. Kept with its room, because the same ids exist in others. */
   const [pick, setPick] = useState<{ room: string; ids: string[] }>({ room: room.id, ids: [] });
   const now = useNow();
-  const others = room.participants.filter((p) => p.id !== 'you' && !p.removed);
+  const others = membersOf(room).filter((p) => p.id !== 'you');
   const picked = pick.room === room.id ? others.filter((p) => pick.ids.includes(p.id)) : [];
   const choose = (ids: string[]) => setPick({ room: room.id, ids });
   const canPost = YOU_MAY_POST.includes(room.status);
