@@ -679,6 +679,13 @@ export class BoardRoom {
     this.active?.controller.abort();
   }
 
+  /** The server is stopping: cuts off a reply in progress, and leaves the room paused so it can resume after a restart. */
+  suspend(): void {
+    if (this.status !== 'running' && this.status !== 'pausing') return;
+    this.setStatus('paused', REBUILT.restart.cutOff);
+    this.active?.controller.abort();
+  }
+
   /** `note` is added to the log line, e.g. how many more turns you asked for. */
   setTurnLimit(n: number, note: Record<string, unknown> = {}): void {
     const limit = checkLimit(n);

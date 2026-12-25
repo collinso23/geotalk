@@ -19,9 +19,10 @@ const types = (file: string) => readLog(file).events.map((e) => e.type);
 function disk() {
   const d = {
     full: '',
+    fullToo: [] as string[],
     part: 0,
     append(file: string, text: string) {
-      if (d.full && file.includes(d.full)) {
+      if ((d.full && file.includes(d.full)) || d.fullToo.some((name) => file.includes(name))) {
         if (d.part !== 0) appendFileSync(file, Buffer.from(text, 'utf8').subarray(0, d.part));
         throw new Error(`ENOSPC: no space left on device, write '${file}'`);
       }
@@ -354,6 +355,37 @@ test('Try again keeps the room as it is when its log lost something', async () =
   } finally {
     await s.close();
   }
+});
+
+test('a stop cuts off every reply, also in rooms that cannot save their pause, and they come back paused', async (t) => {
+  const runs = folder();
+  const d = disk();
+  let s = await startBoard(runs, { append: d.append, replyMs: 60_000 });
+  t.after(() => s.close());
+  const act = (id: string, name: string, body: object = {}) => s.call('POST', `/api/rooms/${id}/${name}`, body);
+  const make = async () => (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }], opening: 'Go' })).body.id;
+  const names = ['fine', 'running', 'pausing', 'blocked', 'ended'];
+  const ids: string[] = [];
+  for (const _ of names) ids.push(await make());
+  const [, running, pausing, blocked, ended] = ids;
+  const rooms = ids.map((id) => s.board.rooms.get(id)!);
+  await act(pausing, 'pause');
+  await act(ended, 'stop');
+  d.full = blocked;
+  assert.equal((await act(blocked, 'rename', { title: 'x' })).status, 507);
+  assert.deepEqual(rooms.map((b) => [b.status, b.blocked !== null]), [['running', false], ['running', false], ['pausing', false], ['running', true], ['stopped', false]]);
+
+  d.fullToo = [running, pausing];
+  await s.close();
+  await Promise.all(rooms.map((b) => b.settled()));
+  assert.deepEqual(rooms.map((b) => b.replying), [null, null, null, null, null], 'no agent outlives the server');
+  assert.deepEqual(rooms.map((b) => b.blocked !== null), [false, true, true, true, false]);
+  assert.equal(types(join(runs, 'board', 'connections.jsonl')).at(-1), 'server.stopped');
+
+  s = await startBoard(runs);
+  const after = await Promise.all(ids.map(async (id) => (await s.call('GET', `/api/rooms/${id}`)).body));
+  assert.deepEqual(after.map((r) => [r.status, r.blocked]), [['paused', null], ['paused', null], ['paused', null], ['paused', null], ['stopped', null]]);
+  for (const r of after.slice(0, 4)) assert.match(r.statusReason, /server stopped/);
 });
 
 test('a room whose number or first lines cannot be saved is not made', async () => {
