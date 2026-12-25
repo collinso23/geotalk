@@ -4,9 +4,8 @@
 // when the server isn't running.
 
 import { APPS, isApp, type AppKind } from './apps.ts';
-import { BLOCKED_NOTE, type BoardRoom } from './board.ts';
-import { SaveError } from './log.ts';
-import { ANONYMOUS_NOTE, isVisible, MAX_TEXT, publicId, REMOVED_NOTE, RoomError, YOU, type Entry, type Participant, type PlaceNews, type ReadEntry } from './room.ts';
+import type { BoardRoom } from './board.ts';
+import { ANONYMOUS_NOTE, BLOCKED_NOTE, isVisible, MAX_TEXT, publicId, REMOVED_NOTE, RoomError, SaveError, YOU, type Entry, type Participant, type PlaceNews, type ReadEntry } from './room.ts';
 import { foldName } from './text.ts';
 
 export { APP_LABEL, APPS, isApp, type AppKind } from './apps.ts';

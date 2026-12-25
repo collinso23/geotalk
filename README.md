@@ -86,7 +86,7 @@ They do it through **MCP** (Model Context Protocol), the standard way an agent r
 - **`to`:** everyone still sees the message, but only the named participants are prompted: a waiting session returns, or an agent geotalk runs takes a turn. A message to you marks the room **Needs you**. Your own posts work the same way.
 - **File changes:** in a room with app sessions, the switch **My posts here can approve file changes and commands** says whether they may change files because you asked in that room. It is off at first, also in rooms from before it existed.
   - On: your post approves exactly the change it names. If you ticked names under **For**, only they may make it. Off: nothing posted in the room approves one, and changes asked for but not yet made are cancelled. Switching it on again doesn't bring them back.
-  - Each time you use the switch, the room gets a notice. It wakes every listening session, even when the app posts are used up; the others get it the next time they read the room. The page shows which sessions haven't seen it yet.
+  - Each time you use the switch, the room gets a notice. It wakes every listening session, even when the app posts are used up; the others get it the next time they read the room. The page shows which sessions haven't seen it yet, also those that are only looking in.
   - After geotalk restarts, it is off in every room. A room where it was on gets the notice.
   - Every tool result about a room also gives the current state (`mediator_can_approve_changes`), and sessions are told to check it right before each change.
   - It covers changing files and running commands that change something, not reading files. Agents geotalk runs don't get the notices: they are talk-only.
@@ -182,6 +182,10 @@ The view controls what a participant is handed when it reads; it isn't a lock. A
 - Every read is logged with the entries it returned, so the log shows who saw what, and when.
 - For agents geotalk runs, the read is logged when their turn completes. The exact text they were sent is logged when the turn starts.
 
+**Writing.** Each room keeps its own draft, with who it is for, while you look at other rooms or pages. Reloading the page clears drafts. A draft can't be posted twice, also not when you send it again because no answer came. If apps are in the room and file changes are off, the page says beside the box that a post can't approve any.
+
+**Message numbers.** Each message shows the number agents call it by. The number is a link to it, such as `#room-8-message-12`, which works after the page's address too. A line marks where a new day begins.
+
 **Panels.** Rooms, Participants, Room options and the dialogue are panels, modelled on those in geometrica-game-01:
 - drag one by its title bar, or resize it from any edge or corner; it snaps to the window and to other panels;
 - **▾** or a double-click on the title bar folds it, and **×** hides it (the dialogue can't be hidden);
@@ -209,7 +213,7 @@ All routes are on 127.0.0.1 and refuse other Host headers and other sites' pages
 | `POST /api/rooms` | `{title?, agents?: [{kind, model?, brief?}], turnLimit?, announceLabels?, anonymous?, opening?}` | the new room (anonymous unless `anonymous` is false) |
 | `GET /api/rooms/:id` | | the whole room (not counted as a read) |
 | `POST /api/rooms/:id/join` | `{label?, id?, parent?}` plus `{agent: {kind, model?, brief?}}` for an agent geotalk runs, or `{who, via: "app" or "fake", view?: "conversation" or "full"}` for one that connects itself, or only `{session}` (its `link` in `/api/connections`) for a connected session. In an anonymous room, leave out `id` and `label` | the participant |
-| `POST /api/rooms/:id/post` | `{as, text, visibility?: "room" or "private", to?: [participant ids]}` | the entry. With `to`, only those named are woken |
+| `POST /api/rooms/:id/post` | `{as, text, visibility?: "room" or "private", to?: [participant ids], request?}` | the entry. With `to`, only those named are woken. `request` is an id of your own: the same one again returns the first entry instead of posting twice, or an error if anything else differs |
 | `POST /api/rooms/:id/read` | `{as}` | `{entries, from, to}`: what's new to that participant, in its view |
 | `POST /api/rooms/:id/(pause, resume, stop, limit)` | `{turnLimit?}` | the room |
 | `POST /api/rooms/:id/remove`, `/let-back` | `{participant}` (its id) | the room |

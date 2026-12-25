@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { fmtTime, fmtWhen } from '../format.ts';
+import { newDay } from '../links.ts';
 import type { ArchivedLog } from '../types.ts';
+import { DayLine } from './EntryItem.tsx';
 
 /** A friendly name for an author in an older log: the old "mediator" is you, single letters were agents. */
 function authorLabel(author: string): string {
@@ -31,19 +33,23 @@ export function ArchiveView({ log, runsDir }: { log: ArchivedLog; runsDir: strin
       <ol className="messages">
         {log.entries.map((e, i) => {
           const color = e.author === 'mediator' || e.author === 'you' ? 'mediator' : `c${authors.indexOf(e.author) % 6}`;
+          const day = newDay(e.at, log.entries[i - 1]?.at);
           return (
-            <li key={i} className={`msg msg-${color}`}>
-              <div className="msg-head">
-                <span className="who">{authorLabel(e.author)}</span>
-                {e.turn !== undefined && <span className="turn">turn {e.turn}</span>}
-                {e.at && (
-                  <time className="when" dateTime={e.at}>
-                    {fmtTime(e.at)}
-                  </time>
-                )}
-              </div>
-              <div className="msg-text">{e.text}</div>
-            </li>
+            <Fragment key={i}>
+              {day && <DayLine at={day} />}
+              <li className={`msg msg-${color}`}>
+                <div className="msg-head">
+                  <span className="who">{authorLabel(e.author)}</span>
+                  {e.turn !== undefined && <span className="turn">turn {e.turn}</span>}
+                  {e.at && (
+                    <time className="when" dateTime={e.at}>
+                      {fmtTime(e.at)}
+                    </time>
+                  )}
+                </div>
+                <div className="msg-text">{e.text}</div>
+              </li>
+            </Fragment>
           );
         })}
       </ol>

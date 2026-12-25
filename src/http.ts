@@ -13,9 +13,9 @@ import { BoardRoom, type AgentSpec, type GuestSpec, type Hooks } from './board.t
 import type { AgentInfo } from './config.ts';
 import { Connections, connectionsLog, linkOf, type AppConnections, type Caller } from './connections.ts';
 import type { Installer, Setup, Target } from './install.ts';
-import { JsonlLog, readLog, SaveError, type Append } from './log.ts';
+import { JsonlLog, readLog, type Append } from './log.ts';
 import { RoomNumbers } from './numbers.ts';
-import { canGoOn, isVisible, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
+import { canGoOn, isVisible, MAX_TEXT, MAX_TITLE, RoomError, SaveError, type AgentRecord, type Participant } from './room.ts';
 import { addSession, APPS, isApp, isRoom, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
@@ -592,7 +592,7 @@ export function createBoard(deps: BoardDeps) {
           return;
         }
         case 'post':
-          json(res, 201, b.post(who(body), body?.text, body?.visibility ?? 'room', { to: body?.to }));
+          json(res, 201, b.post(who(body), body?.text, body?.visibility ?? 'room', { to: body?.to, request: optional(body?.request, 64, 'request') }));
           return;
         case 'read':
           json(res, 200, b.readAs(who(body)));

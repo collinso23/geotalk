@@ -12,9 +12,9 @@
 import { randomBytes } from 'node:crypto';
 import { AbortedError, AgentError, type Agent, type AgentKind, type AgentResume, type Usage } from './agents.ts';
 import { APP_LABEL, isApp } from './apps.ts';
-import { SaveError } from './log.ts';
 import {
   ANONYMOUS_NOTE,
+  BLOCKED_NOTE,
   canGoOn,
   checkText,
   checkTitle,
@@ -26,6 +26,7 @@ import {
   retiredNote,
   Room,
   RoomError,
+  SaveError,
   YOU,
   type AgentRecord,
   type Entry,
@@ -79,10 +80,11 @@ export const PEOPLE_NOTICE = {
   returned: (name: string) => `The Mediator let ${name} back into this room. This notice needs no reply.`,
 };
 
-/** Extras on a post: who should answer, and which connection it came through. */
+/** Extras on a post: who should answer, which connection it came through, and the sender's own id for it (see sentBefore). */
 export interface PostOptions {
   to?: string[];
   connection?: string;
+  request?: string;
 }
 
 /** An agent for geotalk to run, as asked for when creating a room or adding one. */
@@ -159,10 +161,6 @@ class GuardedLog implements EventLog {
     }
   }
 }
-
-/** What everyone is told who tries something in a room that can't be saved. */
-export const BLOCKED_NOTE =
-  'Geotalk couldn\'t save this room, so what you asked for wasn\'t done. The room takes no posts or reads, and nothing in it approves a file change, until the user presses "Try again" for it on the geotalk page.';
 
 export class BoardRoom {
   readonly room: Room;
@@ -490,6 +488,8 @@ export class BoardRoom {
    */
   post(author: string, text: unknown, visibility: Visibility = 'room', options: PostOptions = {}): Entry {
     const p = this.room.require(author);
+    const sent = this.sentBefore(p, text, visibility, options);
+    if (sent) return sent; // before anything that could refuse it now: it is in the room
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which posts its replies at its turns.`);
     if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
     if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
@@ -504,11 +504,21 @@ export class BoardRoom {
     }
     this.noteReopen();
     if (p.temp) this.promote(p.id, 'post', options.connection); // only now: a refused post uses up no name
-    const extra = { ...(to ? { to } : {}), ...(options.connection ? { connection: options.connection } : {}) };
+    const extra = { ...(to ? { to } : {}), ...(options.connection ? { connection: options.connection } : {}), ...(options.request ? { request: options.request } : {}) };
     const entry = this.room.post(p.id, body, { visibility, observed: 'post', extra });
     this.changed();
     if (entry.visibility === 'room') this.wake(`New post from ${p.label}.`);
     return entry;
+  }
+
+  /** The post this author already made with this request id, when the answer to it got lost. The same id for anything else is a mistake. */
+  private sentBefore(p: Participant, text: unknown, visibility: Visibility, { to, request }: PostOptions): Entry | undefined {
+    if (request === undefined) return undefined;
+    const sent = this.room.entries.find((e) => e.author === p.id && e.request === request);
+    if (!sent) return undefined;
+    const ids = (list: unknown) => JSON.stringify([...new Set((Array.isArray(list) ? list : []).map((id) => this.room.participant(id)?.id ?? String(id)))].sort());
+    if (typeof text === 'string' && text.trim() === sent.text && visibility === sent.visibility && ids(to) === ids(sent.to)) return sent;
+    throw new RoomError('conflict', `This was already posted as message ${sent.seq}, with other text or for other people. Change the text to post again.`);
   }
 
   private checkTo(author: string, to: string[] | undefined, visibility: Visibility): string[] | undefined {

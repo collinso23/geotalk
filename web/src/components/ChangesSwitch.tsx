@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { api, errorText } from '../api.ts';
-import { membersOf } from '../format.ts';
+import { isMember } from '../../../src/room.ts';
+import { switchChanges } from '../switchChanges.ts';
 import type { RoomSnapshot } from '../types.ts';
 
 interface Props {
@@ -20,20 +20,14 @@ export function ChangesSwitch({ room, announce, onUpdate }: Props) {
   const stopped = room.status === 'stopped';
   // One with "to" is about something else (see Entry.notice).
   const notice = room.entries.findLast((e) => e.notice && !e.to);
-  const unseen = notice ? membersOf(room).filter((p) => p.via === 'app' && p.readUpTo < notice.seq).map((p) => p.label) : [];
+  // Also the sessions that are only looking in: they get the notice too.
+  const unseen = notice ? room.participants.filter((p) => p.via === 'app' && isMember(p) && p.readUpTo < notice.seq).map((p) => p.label) : [];
 
   async function set(next: boolean) {
     if (busy || stopped) return;
     setBusy(true);
-    try {
-      onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}/approve-changes`, { on: next }));
-      setError('');
-      announce(`File changes ${next ? 'on' : 'off'}. The room’s sessions get a notice.`);
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
+    setError(await switchChanges(room, next, announce, onUpdate));
+    setBusy(false);
   }
 
   return (

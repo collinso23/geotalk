@@ -3,8 +3,8 @@
 // a number is never used twice, even if a room's log is deleted.
 
 import { existsSync } from 'node:fs';
-import { openLog, readLog, SaveError, type Append } from './log.ts';
-import type { EventLog, LoggedEvent } from './room.ts';
+import { openLog, readLog, type Append } from './log.ts';
+import { SaveError, type EventLog, type LoggedEvent } from './room.ts';
 
 export class RoomNumbers {
   private readonly file: string;

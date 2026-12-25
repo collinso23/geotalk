@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { BoardRoom, CHANGES_NOTICE, type Hooks } from '../src/board.ts';
-import { JsonlLog, readLog, SaveError } from '../src/log.ts';
+import { JsonlLog, readLog } from '../src/log.ts';
 import { RoomNumbers } from '../src/numbers.ts';
-import { canGoOn, formatOf, YOU, type LoggedEvent } from '../src/room.ts';
+import { canGoOn, formatOf, SaveError, YOU, type LoggedEvent } from '../src/room.ts';
 import { startBoard } from './board-server.ts';
 import { CODE, FakeAgent } from './helpers.ts';
 

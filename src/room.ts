@@ -46,6 +46,10 @@ export const ANONYMOUS_NOTE =
 export const REMOVED_NOTE =
   "The Mediator removed you from this room. You can't read or post there any more. Stop any work that was asked for there, and don't try to get back in under any name. Tell your user; only they can let you back in, on the geotalk page.";
 
+/** What everyone is told who tries something in a room that can't be saved. */
+export const BLOCKED_NOTE =
+  'Geotalk couldn\'t save this room, so what you asked for wasn\'t done. The room takes no posts or reads, and nothing in it approves a file change, until the user presses "Try again" for it on the geotalk page.';
+
 export type Who = 'claude' | 'codex' | 'you' | 'echo';
 /** How a participant is connected: page = you; app = a standalone app (Stage 2); geotalk = run by geotalk; fake = echo or a test fake. */
 export type Via = 'page' | 'app' | 'geotalk' | 'fake';
@@ -171,6 +175,8 @@ export interface Entry {
   notice?: true;
   /** Which connection posted it, for apps connected through the board tools. */
   connection?: string;
+  /** The page's own id for this post, so sending it twice gives one post. */
+  request?: string;
   /** Replies from agents geotalk runs: */
   turn?: number;
   input?: string;
@@ -214,6 +220,16 @@ export interface JoinSpec {
 
 /** What gave a temp its lasting name. */
 export type PromotedBy = 'post' | 'wait' | 'page';
+
+/** Something couldn't be saved, so it doesn't count. `detail` is for you only: it can name files and folders. */
+export class SaveError extends Error {
+  readonly detail: string;
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+    this.name = 'SaveError';
+    this.detail = cause instanceof SaveError ? cause.detail : cause instanceof Error ? cause.message : String(cause);
+  }
+}
 
 /** invalid → 400, missing → 404, conflict → 409 at the HTTP layer. */
 export class RoomError extends Error {
@@ -634,7 +650,7 @@ export class Room {
     const label = this.labelOf(entry.author);
     if (reader === YOU) return { ...entry, label };
     if (this.participant(reader)?.view === 'full') {
-      const { connection: _connection, ...rest } = entry; // ids of sessions are for you only
+      const { connection: _connection, request: _request, ...rest } = entry; // ids of sessions are for you only
       return { ...rest, label };
     }
     return { seq: entry.seq, author: entry.author, label, visibility: entry.visibility, at: entry.at, text: entry.text, ...(entry.to?.length ? { to: entry.to } : {}), ...(entry.notice ? { notice: true } : {}) };

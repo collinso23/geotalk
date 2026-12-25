@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { BLOCKED_NOTE } from '../../../src/room.ts';
 import { api, errorText } from '../api.ts';
 import type { RoomSnapshot } from '../types.ts';
 
@@ -15,7 +16,8 @@ export function BlockedNote({ room, onUpdate }: { room: RoomSnapshot; onUpdate: 
       onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}/try-again`, {}));
       setError('');
     } catch (err) {
-      setError(errorText(err));
+      const text = errorText(err);
+      setError(text === BLOCKED_NOTE ? 'It still can’t be saved.' : text);
     } finally {
       setBusy(false);
     }

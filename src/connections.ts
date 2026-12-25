@@ -12,8 +12,8 @@
 // switches are rebuilt from it at startup. Hellos aren't logged.
 
 import { randomUUID } from 'node:crypto';
-import { openLog, SaveError, type Append } from './log.ts';
-import { RoomError, type EventLog, type LoggedEvent } from './room.ts';
+import { openLog, type Append } from './log.ts';
+import { RoomError, SaveError, type EventLog, type LoggedEvent } from './room.ts';
 import { APPS, APP_LABEL, isApp, isSessionId, type Activity, type AppKind } from './tools.ts';
 
 /** A connection that hasn't said hello for this long is gone. */

@@ -3,17 +3,7 @@
 
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { EventLog, LoggedEvent } from './board.ts';
-
-/** Something couldn't be saved, so it doesn't count. `detail` is for you only: it can name files and folders. */
-export class SaveError extends Error {
-  readonly detail: string;
-  constructor(message: string, cause: unknown) {
-    super(message, { cause });
-    this.name = 'SaveError';
-    this.detail = cause instanceof SaveError ? cause.detail : cause instanceof Error ? cause.message : String(cause);
-  }
-}
+import { SaveError, type EventLog, type LoggedEvent } from './room.ts';
 
 /** Adds text to the end of a file. Tests put one here that fails. */
 export type Append = (file: string, text: string) => void;

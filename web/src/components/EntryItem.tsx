@@ -1,9 +1,19 @@
 import { colorOf, fmtNum, fmtTime, labelOf, OBSERVED, quoteArg } from '../format.ts';
 import { countHidden } from '../../../src/text.ts';
+import { fmtDay, linkTo } from '../links.ts';
 import type { Entry, RoomSnapshot } from '../types.ts';
 
-/** One message. Its text is shown as text, never as HTML. */
-export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot }) {
+/** The line between two messages from different days. */
+export function DayLine({ at }: { at: string }) {
+  return (
+    <li className="day">
+      <time dateTime={at}>{fmtDay(at)}</time>
+    </li>
+  );
+}
+
+/** One message. Its text is shown as text, never as HTML. `linked`: you followed a link to it. */
+export function EntryItem({ entry: e, room, linked }: { entry: Entry; room: RoomSnapshot; linked: boolean }) {
   const author = room.participants.find((p) => p.id === e.author);
   const label = labelOf(room, e.author);
   const isReply = e.input !== undefined;
@@ -18,8 +28,11 @@ export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot
   if (e.model) facts.push(e.model);
 
   return (
-    <li className={`msg msg-${colorOf(room, e.author)}${e.visibility === 'private' ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
+    <li id={linkTo(room, e.seq).slice(1)} tabIndex={-1} className={`msg msg-${colorOf(room, e.author)}${linked ? ' msg-linked' : ''}${e.visibility === 'private' ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
       <div className="msg-head">
+        <a className="number" href={linkTo(room, e.seq)} title="Link to this message">
+          <span className="sr-only">Message </span>#{e.seq}
+        </a>
         <span className="who">{label}</span>
         {author?.agent && (
           <span className="kind">

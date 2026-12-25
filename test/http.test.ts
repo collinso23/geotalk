@@ -53,6 +53,39 @@ test('create a room, post as you, and read it back as a participant that joined'
   }
 });
 
+test('the same request posts once, also after a restart and when the room would refuse it now', async (t) => {
+  const runs = tempRuns();
+  let s = await startBoard(runs);
+  t.after(() => s.close());
+  const id = (await s.call('POST', '/api/rooms', { opening: 'Hi' })).body.id;
+  const other = (await s.call('POST', '/api/rooms', { opening: 'Hi' })).body.id;
+  for (const who of ['claude', 'codex']) await s.call('POST', `/api/rooms/${id}/join`, { who, via: 'app' });
+  const post = (body: object, room = id) => s.call('POST', `/api/rooms/${room}/post`, { as: 'you', request: 'request-1', ...body });
+  const count = async () => (await s.call('GET', `/api/rooms/${id}`)).body.entries.length;
+
+  const [first, twin] = await Promise.all([post({ text: 'Go ', to: ['A', 'B'] }), post({ text: 'Go ', to: ['A', 'B'] })]);
+  assert.deepEqual([first.status, first.body], [twin.status, twin.body]);
+  assert.equal(await count(), 2);
+  for (const body of [{ text: 'Stop', to: ['A', 'B'] }, { text: 'Go', to: ['A'] }, { text: 'Go' }, { text: 'Go', to: ['A', 'B'], visibility: 'private' }]) {
+    const r = await post(body);
+    assert.equal(r.status, 409);
+    assert.match(r.body.error, /already posted as message 2/);
+  }
+  assert.equal((await post({ text: 'Go' }, other)).status, 201, 'another room');
+  assert.equal((await post({ text: 'Go', as: 'A' })).status, 201, 'another author');
+  const read = await s.call('POST', `/api/rooms/${id}/read`, { as: 'B' });
+  assert.doesNotMatch(JSON.stringify(read.body), /request/, 'it is for the page only');
+
+  await s.close();
+  s = await startBoard(runs);
+  assert.deepEqual((await post({ text: 'Go', to: ['B', 'A'] })).body, first.body);
+  await s.call('POST', `/api/rooms/${id}/remove`, { participant: 'A' });
+  await s.call('POST', `/api/rooms/${id}/stop`, {});
+  assert.equal((await post({ text: 'Go', to: ['A', 'B'] })).status, 201, 'it is in the room, though it would be refused now');
+  assert.equal((await post({ text: 'Go', request: 'request-2' })).status, 409);
+  assert.equal(await count(), 4, 'with the notice about the removal');
+});
+
 test('private posts reach only their author and you', async () => {
   const s = await startBoard(tempRuns());
   try {
