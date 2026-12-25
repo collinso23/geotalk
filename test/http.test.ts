@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { PROJECT_ROOT } from '../src/config.ts';
 import { Installer, type RunResult } from '../src/install.ts';
+import { readLog } from '../src/log.ts';
 import { startBoard } from './board-server.ts';
 
 /** A raw request, for headers fetch won't let us set. */
@@ -140,6 +141,42 @@ test('a restarted board lists the same rooms', async () => {
     assert.deepEqual(room.entries.map((e: any) => e.text), ['still here']);
   } finally {
     await b.close();
+  }
+});
+
+test('a clean stop cuts off replies but leaves their rooms paused, to resume after a restart', async () => {
+  const runs = tempRuns();
+  let s = await startBoard(runs, { replyMs: 60_000 });
+  try {
+    const create = async (more: object) => (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }, { kind: 'echo' }], turnLimit: 2, ...more })).body.id;
+    const [replying, pausing, ended, waiting] = [await create({ opening: 'Go' }), await create({ opening: 'Go' }), await create({ opening: 'Go' }), await create({})];
+    await s.call('POST', `/api/rooms/${pausing}/pause`, {});
+    await s.call('POST', `/api/rooms/${ended}/stop`, {});
+    const get = async (id: string) => (await s.call('GET', `/api/rooms/${id}`)).body;
+    const statuses = async () => [(await get(replying)).status, (await get(pausing)).status, (await get(ended)).status, (await get(waiting)).status];
+    assert.deepEqual(await statuses(), ['running', 'pausing', 'stopped', 'waiting']);
+
+    await s.close();
+    for (const id of [replying, pausing]) {
+      const turns = readLog(join(runs, `${id}.jsonl`)).events.map((e) => e.type).filter((type) => type.startsWith('turn.'));
+      assert.deepEqual(turns, ['turn.started', 'turn.aborted'], 'the reply is cut off, and no other turn starts');
+    }
+
+    s = await startBoard(runs);
+    assert.deepEqual(await statuses(), ['paused', 'paused', 'stopped', 'waiting'], 'only the room you stopped has ended');
+    for (const id of [replying, pausing]) {
+      assert.match((await get(id)).statusReason, /server stopped/);
+      assert.equal((await s.call('POST', `/api/rooms/${id}/resume`, {})).status, 200);
+      let room = await get(id);
+      for (let i = 0; i < 100 && room.status !== 'finished'; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+        room = await get(id);
+      }
+      assert.equal(room.status, 'finished');
+      assert.deepEqual(room.entries.map((e: any) => e.author), ['you', 'A', 'B'], 'the agent that was cut off replies first');
+    }
+  } finally {
+    await s.close();
   }
 });
 

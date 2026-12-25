@@ -585,14 +585,14 @@ export function createBoard(deps: BoardDeps) {
       allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
       allowedOrigins = new Set([...allowedHosts].map((h) => `http://${h}`));
     },
-    /** Stops replies in progress, so agent processes don't outlive the server. */
+    /** Cuts off replies in progress, so agent processes don't outlive the server. Their rooms are left paused. */
     shutdown(): void {
       stopping = true;
       clearInterval(keepAlive);
       clearInterval(expiry);
       for (const call of inProgress) call.abort(SHUTDOWN);
       connections.stopped();
-      for (const b of rooms.values()) if (b.status === 'running' || b.status === 'pausing') b.stop();
+      for (const b of rooms.values()) b.suspend();
       for (const res of clients) res.end();
       clients.clear();
     },

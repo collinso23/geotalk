@@ -15,8 +15,8 @@ const AGENTS: AgentInfo[] = [
   { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true, models: [] },
 ];
 
-/** `port` 0 picks a free one. */
-export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number } = {}) {
+/** `port` 0 picks a free one. `replyMs` is how long each agent takes to reply. */
+export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number; replyMs?: number } = {}) {
   const board = createBoard({
     runsDir,
     installer: options.installer,
@@ -26,7 +26,7 @@ export async function startBoard(runsDir: string, options: { port?: number; inst
     agentInfo: AGENTS,
     limits: { defaultTurnLimit: 4 },
     talkOnlyArgs: { claude: [], codex: [], echo: [] },
-    makeAgent: () => new EchoAgent(0),
+    makeAgent: () => new EchoAgent(options.replyMs ?? 0),
     describeAgent: (roomId, pid) => ({ workDir: join(runsDir, 'work', roomId, pid) }),
   });
   board.loadSaved();

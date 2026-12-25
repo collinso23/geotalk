@@ -122,6 +122,7 @@ const HALTED: Status[] = ['paused', 'finished', 'failed'];
 /** Statuses in which you may post. */
 const YOU_MAY_POST: Status[] = ['waiting', ...HALTED];
 const WAITING_REASON = 'Nothing new for any agent. A post continues the room.';
+const SERVER_STOPPED = 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.';
 
 export class BoardRoom {
   readonly room: Room;
@@ -258,7 +259,7 @@ export class BoardRoom {
     }
     if (b.status === 'running' || b.status === 'pausing') {
       b.status = 'paused';
-      b.statusReason = 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.';
+      b.statusReason = SERVER_STOPPED;
     } else if (!b.statusReason) {
       b.statusReason = b.waitingReason();
     }
@@ -547,6 +548,13 @@ export class BoardRoom {
     this.noteReopen();
     const reason = this.active ? `Stopped by mediator; ${this.room.labelOf(this.active.participant)}'s reply was cut off.` : 'Stopped by mediator.';
     this.setStatus('stopped', reason);
+    this.active?.controller.abort();
+  }
+
+  /** The server is stopping: cuts off a reply in progress, and leaves the room paused so it can resume after a restart. */
+  suspend(): void {
+    if (this.status !== 'running' && this.status !== 'pausing') return;
+    this.setStatus('paused', SERVER_STOPPED);
     this.active?.controller.abort();
   }
 
