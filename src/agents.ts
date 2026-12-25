@@ -1,23 +1,27 @@
-// Agent adapters: each one runs a coding-agent CLI headlessly for one turn and
-// returns its reply. Sessions are resumed between turns, so each agent keeps its
-// own memory of the conversation; GeoTalk only sends what is new to it.
-
-import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+// What the rest of geotalk uses to run an agent for one turn: send it text,
+// follow what it does piece by piece, and get the result. How each program is
+// run is in claude.ts and codex.ts; the process itself is in program.ts.
+// An agent keeps its own memory of the conversation between turns, so geotalk
+// only sends it what is new.
 
 export type AgentKind = 'claude' | 'codex' | 'echo';
 
 export interface Usage {
   inputTokens: number;
   cachedInputTokens: number;
+  /** Everything the agent wrote, its thinking included. */
   outputTokens: number;
+  /** How much of that was thinking. Absent in records from before 2026-12-25, which counted Codex's thinking twice. */
+  thinkingTokens?: number;
   /** Claude Code reports a cost at API prices even on a subscription. */
   costUsd?: number;
 }
 
-/** A tool call seen in the CLI's own output, not the model's description of one. */
+/** A tool call seen in the program's own output, not the model's description of one. */
 export interface ToolCall {
   name: string;
+  /** One of geotalk's own tools for this room. */
+  own?: true;
   /** Its arguments or command, shortened. */
   input?: string;
   /** What came back, shortened. */
@@ -26,18 +30,78 @@ export interface ToolCall {
   error?: string;
 }
 
-/** Tool activity in one turn, read from the CLI's output stream (rule 4: observed, not claimed). */
+/** Tool activity in one turn, read from the program's output (rule 4: observed, not claimed). */
 export interface ToolActivity {
-  /** The tools the CLI says the model had this turn. Only Claude Code reports this; undefined means not reported. */
+  /** The tools the program says the model had this turn. Only Claude Code reports this; undefined means not reported. */
   available?: string[];
   calls: ToolCall[];
 }
 
+/** One finished piece of a turn. A tool call is there from its start, and `running` until it ends. */
+export type Piece = { kind: 'thinking' | 'text'; text: string } | { kind: 'tool'; call: ToolCall; running?: true };
+
+/** What a turn's pieces add up to, also those of a turn that was cut off. */
+export function recordOf(pieces: readonly Piece[]): { text: string; thinking: string[]; calls: ToolCall[] } {
+  const texts = (kind: 'thinking' | 'text') => pieces.flatMap((p) => (p.kind === kind ? [p.text] : []));
+  return { text: texts('text').join('\n\n'), thinking: texts('thinking'), calls: pieces.flatMap((p) => (p.kind === 'tool' ? [p.call] : [])) };
+}
+
+/** Collects a turn's pieces as they arrive, and tells whoever follows the turn. */
+export class Pieces {
+  readonly list: Piece[] = [];
+  private readonly places = new Map<string, number>();
+  private readonly changed: (pieces: Piece[]) => void;
+
+  constructor(onChange: (pieces: Piece[]) => void = () => {}) {
+    this.changed = onChange;
+  }
+
+  add(kind: 'thinking' | 'text', text: unknown): void {
+    if (typeof text !== 'string' || !text.trim()) return;
+    this.list.push({ kind, text: text.trim() });
+    this.changed(this.list);
+  }
+
+  /** A tool call by the id the program gives it: new, or more about one that is already here. */
+  tool(id: string, call: ToolCall, running: boolean): void {
+    const at = this.places.get(id) ?? this.list.length;
+    this.places.set(id, at);
+    this.list[at] = { kind: 'tool', call, ...(running ? { running: true as const } : {}) };
+    this.changed(this.list);
+  }
+
+  call(id: string): ToolCall | undefined {
+    const piece = this.list[this.places.get(id) ?? -1];
+    return piece?.kind === 'tool' ? piece.call : undefined;
+  }
+}
+
+/** One turn, as the rest of geotalk asks for it. */
+export interface Turn {
+  /** Aborting it stops the program and everything it started. */
+  signal: AbortSignal;
+  /** Called with all pieces so far, whenever one arrives or a tool call ends. */
+  onPieces?: (pieces: Piece[]) => void;
+  /** Called when geotalk ends the program early, for whatever reason. It takes a moment to be gone; nothing it still asks for should count. */
+  onEnding?: () => void;
+  /** Good for geotalk's own tools, during this turn only. Without it the agent gets none. */
+  key?: string;
+  /** More arguments for the program. They hold the turn to what the self-check checked (see Gate in talk-check.ts). */
+  args?: string[];
+}
+
 export interface TurnResult {
+  /** Everything the agent said outside its tools. */
   text: string;
+  /** What it showed of its thinking: often a summary, or nothing. */
+  thinking?: string[];
   /** This turn's tokens. */
   usage?: Usage;
-  /** Codex only: the running totals for its thread, as Codex reports them. Logged so a restart can carry on from them. */
+  /**
+   * The counts as the program reported them. For Codex, all are running totals
+   * for its thread; for Claude Code, only the cost is one, for its session.
+   * Logged so a restart can carry on from them.
+   */
   usageTotals?: Usage;
   tools?: ToolActivity;
   model?: string;
@@ -48,18 +112,38 @@ export interface TurnResult {
   durationMs: number;
 }
 
-/** What the log says about an agent's CLI session, for continuing it (e.g. after a server restart). */
+/** What the log says about an agent's session, for continuing it (e.g. after a server restart). */
 export interface AgentResume {
   /** Claude session id or Codex thread id. */
   sessionId: string;
-  /** What the CLI reported after the session's last completed turn (Codex: its running totals). */
+  /** What the program reported after the session's last completed turn (see TurnResult.usageTotals). */
   usageTotals?: Usage;
 }
 
 export interface Agent {
   readonly kind: AgentKind;
-  send(input: string, signal: AbortSignal): Promise<TurnResult>;
+  send(input: string, turn: Turn): Promise<TurnResult>;
 }
+
+/** How to run one agent. */
+export interface AgentOptions {
+  /** The program, and any arguments that come before geotalk's own. */
+  command: string[];
+  /** Its own empty folder, the same one every turn. */
+  cwd: string;
+  /** Blank means the program's default model. */
+  model: string;
+  timeoutMs: number;
+  /** Continues a session started earlier (e.g. before a server restart). */
+  resume?: AgentResume;
+  /** How to start geotalk's tool server for this agent. Without it the agent has no tools. */
+  toolServer?: { command: string; args: string[] };
+  /** Only for the self-check, which swaps in a fake model and invented settings. */
+  extra?: { args?: string[]; env?: Record<string, string> };
+}
+
+/** The variable that carries a turn's key to geotalk's tool server (src/mcp.ts), so it is on no command line and in no log. */
+export const KEY_VARIABLE = 'GEOTALK_ROOM_KEY';
 
 export interface FailureDetail {
   argv: string[];
@@ -68,6 +152,7 @@ export interface FailureDetail {
   durationMs: number;
 }
 
+/** The turn failed. The message says why, for you. */
 export class AgentError extends Error {
   readonly detail: FailureDetail;
   constructor(message: string, detail: FailureDetail) {
@@ -77,107 +162,30 @@ export class AgentError extends Error {
   }
 }
 
+/** The turn was stopped on purpose. */
 export class AbortedError extends Error {
-  constructor() {
+  readonly detail?: FailureDetail;
+  constructor(detail?: FailureDetail) {
     super('Turn aborted.');
     this.name = 'AbortedError';
+    this.detail = detail;
   }
 }
 
-// ---------------------------------------------------------------------------
-// Process runner
+// ---- helpers for reading a program's output ---------------------------------
 
-interface ProcResult {
-  code: number | null;
-  lines: string[];
-  stderr: string;
-  durationMs: number;
-}
-
-const STDERR_CAP = 20_000;
-
-export function runProcess(
-  exe: string,
-  argv: string[],
-  input: string,
-  cwd: string,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<ProcResult> {
-  return new Promise((resolve, reject) => {
-    const started = Date.now();
-    const lines: string[] = [];
-    let stderr = '';
-    let pending = '';
-    let aborted = false;
-    let timedOut = false;
-    const detail = (): FailureDetail => ({ argv, rawLines: lines, stderr, durationMs: Date.now() - started });
-
-    if (signal.aborted) {
-      reject(new AbortedError());
-      return;
-    }
-
-    const child = spawn(exe, argv, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-
-    const onAbort = () => {
-      aborted = true;
-      child.kill();
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill();
-    }, timeoutMs);
-
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      pending += chunk;
-      const parts = pending.split(/\r?\n/);
-      pending = parts.pop() ?? '';
-      for (const p of parts) if (p.trim()) lines.push(p);
-    });
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      if (stderr.length < STDERR_CAP) stderr += chunk.slice(0, STDERR_CAP - stderr.length);
-    });
-    child.stdin.on('error', () => {
-      /* the process may exit before reading stdin; the close handler reports it */
-    });
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      reject(new AgentError(`Could not start ${exe}: ${err.message}`, detail()));
-    });
-
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      if (pending.trim()) lines.push(pending);
-      if (aborted) return reject(new AbortedError());
-      if (timedOut) return reject(new AgentError(`No reply within ${Math.round(timeoutMs / 1000)} s; the process was stopped.`, detail()));
-      resolve({ code, lines, stderr, durationMs: Date.now() - started });
-    });
-
-    child.stdin.end(input, 'utf8');
-  });
-}
-
-function parseJsonLines(lines: string[]): Record<string, any>[] {
-  const out: Record<string, any>[] = [];
-  for (const line of lines) {
-    try {
-      const value = JSON.parse(line);
-      if (value && typeof value === 'object') out.push(value);
-    } catch {
-      /* non-JSON output is kept in rawLines for the log */
-    }
+/** One line of JSON output, or null for anything else (which is kept in the log). */
+export function parseLine(line: string): Record<string, any> | null {
+  try {
+    const value = JSON.parse(line);
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
   }
-  return out;
 }
 
-function tail(text: string, n = 400): string {
+/** The end of a program's error output. */
+export function tail(text: string, n = 400): string {
   const t = text.trim();
   return t.length > n ? '…' + t.slice(-n) : t;
 }
@@ -185,7 +193,7 @@ function tail(text: string, n = 400): string {
 const TOOL_TEXT_CAP = 2000;
 
 /** A tool's input or output as short text: strings as they are, content blocks by their text, anything else as JSON. */
-function toolText(value: unknown): string | undefined {
+export function toolText(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   let text: string;
   if (typeof value === 'string') text = value;
@@ -196,283 +204,41 @@ function toolText(value: unknown): string | undefined {
 }
 
 /** Leaves out fields that have no value, so the log and the page only show what was seen. */
-function toolCall(name: string, fields: Omit<ToolCall, 'name'>): ToolCall {
+export function toolCall(name: string, fields: Omit<ToolCall, 'name'>): ToolCall {
   const call: ToolCall = { name };
+  if (fields.own) call.own = true;
   for (const key of ['input', 'output', 'error'] as const) if (fields[key] !== undefined) call[key] = fields[key];
   return call;
 }
 
-// ---------------------------------------------------------------------------
-// Claude Code: `claude -p` with stream-json output, all built-in tools off,
-// no MCP servers. First turn fixes the session id; later turns resume it.
-
-/** Flags that make Claude Code talk-only. Recorded in every run log. */
-export const CLAUDE_TALK_ONLY_ARGS = ['--tools', '', '--strict-mcp-config'];
-
-export class ClaudeAgent implements Agent {
-  readonly kind = 'claude' as const;
-  private sessionId: string | undefined;
-  private started = false;
-  private readonly exe: string;
-  private readonly cwd: string;
-  private readonly model: string;
-  private readonly timeoutMs: number;
-
-  /** Pass `resume` to continue a session started earlier (e.g. before a server restart). */
-  constructor(exe: string, cwd: string, model: string, timeoutMs: number, resume?: AgentResume) {
-    this.exe = exe;
-    this.cwd = cwd;
-    this.model = model;
-    this.timeoutMs = timeoutMs;
-    if (resume?.sessionId) {
-      this.sessionId = resume.sessionId;
-      this.started = true;
-    }
-  }
-
-  async send(input: string, signal: AbortSignal): Promise<TurnResult> {
-    const argv = ['-p', '--output-format', 'stream-json', '--verbose', ...CLAUDE_TALK_ONLY_ARGS];
-    if (this.model) argv.push('--model', this.model);
-    if (!this.started) {
-      this.sessionId = randomUUID();
-      argv.push('--session-id', this.sessionId);
-    } else {
-      argv.push('--resume', this.sessionId as string);
-    }
-
-    const r = await runProcess(this.exe, argv, input, this.cwd, signal, this.timeoutMs);
-    const detail: FailureDetail = { argv, rawLines: r.lines, stderr: r.stderr, durationMs: r.durationMs };
-    const parsed = parseClaudeOutput(r.lines, r.code, r.stderr);
-    if ('error' in parsed) throw new AgentError(parsed.error, detail);
-    this.started = true;
-    return { ...parsed, sessionId: this.sessionId, argv, rawLines: r.lines, stderr: r.stderr, durationMs: r.durationMs };
-  }
+/** The watch during each turn: a tool that should be off ran anyway, or may have (`ran` false). Throwing this ends the turn. */
+export function forbidden(program: string, call: ToolCall, ran = true): Error {
+  if (!ran) return new Error(`${program} asked for a tool that geotalk doesn't know: ${call.name}. It doesn't say whether the tool ran, so geotalk stopped the turn.`);
+  const input = call.input ? ` (${call.input.length > 200 ? `${call.input.slice(0, 200)}…` : call.input})` : '';
+  return new Error(`${program} used a tool that should be off: ${call.name}${input}. Geotalk stopped it, but can't undo what it did. Check that before you resume.`);
 }
 
-type Parsed = { text: string; usage?: Usage; model?: string; tools: ToolActivity } | { error: string };
+/** What you can do when a program doesn't continue an agent's own conversation. Going on would give it only what's new. */
+export const START_ANEW = "It wouldn't remember this room. Remove this agent and add a new one, which gets the whole conversation.";
 
-/** Reads `claude -p --output-format stream-json` output. */
-export function parseClaudeOutput(lines: string[], code: number | null, stderr: string): Parsed {
-  let model: string | undefined;
-  let result: Record<string, any> | undefined;
-  let available: string[] | undefined;
-  const calls: ToolCall[] = [];
-  const callsById = new Map<string, ToolCall>();
-  for (const ev of parseJsonLines(lines)) {
-    if (ev.type === 'system' && ev.subtype === 'init') {
-      if (typeof ev.model === 'string') model = ev.model;
-      if (Array.isArray(ev.tools)) available = ev.tools.map(String);
-    }
-    const content: unknown[] = Array.isArray(ev.message?.content) ? ev.message.content : [];
-    for (const c of content as Record<string, any>[]) {
-      if (ev.type === 'assistant' && (c?.type === 'tool_use' || c?.type === 'server_tool_use')) {
-        const call = toolCall(String(c.name ?? 'tool'), { input: toolText(c.input) });
-        calls.push(call);
-        if (c.id) callsById.set(String(c.id), call);
-      } else if (ev.type === 'user' && c?.type === 'tool_result') {
-        const call = callsById.get(String(c.tool_use_id));
-        if (!call) continue;
-        const text = toolText(c.content) ?? '';
-        if (c.is_error) call.error = text || 'failed';
-        else call.output = text;
-      }
-    }
-    if (ev.type === 'result') result = ev;
-  }
-  if (!result) return { error: `Claude Code exited (code ${code}) without a result. ${tail(stderr)}`.trim() };
-  if (result.is_error) return { error: `Claude Code reported an error: ${String(result.result ?? result.subtype ?? 'unknown')}` };
-  const u = result.usage ?? {};
-  const cacheRead = Number(u.cache_read_input_tokens ?? 0);
-  return {
-    text: String(result.result ?? ''),
-    model,
-    tools: available === undefined ? { calls } : { available, calls },
-    usage: {
-      inputTokens: Number(u.input_tokens ?? 0) + cacheRead + Number(u.cache_creation_input_tokens ?? 0),
-      cachedInputTokens: cacheRead,
-      outputTokens: Number(u.output_tokens ?? 0),
-      costUsd: typeof result.total_cost_usd === 'number' ? result.total_cost_usd : undefined,
-    },
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Codex: `codex exec --json`, read-only sandbox, web search and tool features
-// off, and the user's config.toml not loaded. First turn starts a thread;
-// later turns use `codex exec resume <id>`.
-
-const CODEX_FEATURES_OFF = [
-  'shell_tool',
-  'unified_exec',
-  'multi_agent',
-  'view_image',
-  'image_generation',
-  'browser_use',
-  'computer_use',
-  'apps',
-  'plugins',
-  'sleep_tool',
-  'goals',
-];
+export const ZERO_USAGE: Usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, thinkingTokens: 0 };
 
 /**
- * Flags that make Codex as close to talk-only as it allows. Recorded in every run log.
- *
- * `--ignore-user-config` skips `%USERPROFILE%\.codex\config.toml`; sign-in still works.
- * That file is where the Codex desktop app adds its tool servers (a JavaScript
- * runner, `node_repl`) and plugins (browser, computer use), and the feature
- * switches below don't turn those off. It also holds your default model, so a
- * blank model means Codex's built-in default here, not the one in that file.
- *
- * `agents.enabled=false` removes the subagent tools (spawn_agent and the rest),
- * which recent models get regardless of the feature switches.
- *
- * What Codex 0.178 and 0.180 still give the model, because its model catalog decides it:
- * `exec`, a JavaScript runner in an isolated V8 with no files or network, which
- * can call apply_patch (refused in the read-only sandbox), the clock and tools
- * to ask or message the user. It can also list tool servers' resources (list_mcp_resources);
- * with no user config there are none (a real run on 2026-12-17 got
- * {"resources":[]}). To list them without a model call: `codex debug prompt-input`
- * with these -c flags and CODEX_HOME set to an empty folder (that command doesn't
- * take --ignore-user-config).
+ * `totals` minus `earlier`. Undefined if they can't be compared: a count went
+ * down, or `earlier` is from before thinking was counted once (see Usage).
  */
-export const CODEX_TALK_ONLY_ARGS = [
-  '--ignore-user-config',
-  '-c', 'sandbox_mode="read-only"',
-  '-c', 'web_search="disabled"',
-  '-c', 'agents.enabled=false',
-  ...CODEX_FEATURES_OFF.flatMap((f) => ['-c', `features.${f}=false`]),
-];
-
-export class CodexAgent implements Agent {
-  readonly kind = 'codex' as const;
-  private threadId: string | undefined;
-  /** What Codex reported after this thread's last completed turn. Unknown when continuing a thread with no record of it. */
-  private totals: Usage | undefined;
-  private readonly exe: string;
-  private readonly cwd: string;
-  private readonly model: string;
-  private readonly timeoutMs: number;
-
-  /** Pass `resume` to continue a thread started earlier (e.g. before a server restart). */
-  constructor(exe: string, cwd: string, model: string, timeoutMs: number, resume?: AgentResume) {
-    this.exe = exe;
-    this.cwd = cwd;
-    this.model = model;
-    this.timeoutMs = timeoutMs;
-    this.threadId = resume?.sessionId || undefined;
-    this.totals = this.threadId ? resume?.usageTotals : undefined;
-  }
-
-  async send(input: string, signal: AbortSignal): Promise<TurnResult> {
-    const common = ['--json', '--skip-git-repo-check', ...CODEX_TALK_ONLY_ARGS];
-    if (this.model) common.push('-m', this.model);
-    const before = this.threadId;
-    const argv = before ? ['exec', 'resume', before, ...common, '-'] : ['exec', ...common, '-'];
-
-    const r = await runProcess(this.exe, argv, input, this.cwd, signal, this.timeoutMs);
-    const detail: FailureDetail = { argv, rawLines: r.lines, stderr: r.stderr, durationMs: r.durationMs };
-    const parsed = parseCodexOutput(r.lines, r.code, r.stderr);
-    if (parsed.threadId) this.threadId = parsed.threadId;
-    if ('error' in parsed) throw new AgentError(parsed.error, detail);
-
-    // Codex reports token use as running totals for the thread, so this turn's
-    // share is the change since the last turn. A new thread starts from zero.
-    // (A failed turn's tokens, if any, are counted in the next one.)
-    const totals = parsed.usage;
-    const baseline = before && this.threadId === before ? this.totals : ZERO_USAGE;
-    const usage = totals && baseline ? usageSince(totals, baseline) : undefined;
-    if (totals) this.totals = totals;
-    return {
-      text: parsed.text,
-      usage,
-      usageTotals: totals,
-      tools: parsed.tools,
-      sessionId: this.threadId,
-      argv,
-      rawLines: r.lines,
-      stderr: r.stderr,
-      durationMs: r.durationMs,
-    };
-  }
-}
-
-const ZERO_USAGE: Usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 };
-
-/** `totals` minus `earlier`; undefined if any count went down, which would mean they aren't the same running total. */
 export function usageSince(totals: Usage, earlier: Usage): Usage | undefined {
-  const d = {
+  if (totals.thinkingTokens !== undefined && earlier.thinkingTokens === undefined) return undefined;
+  const d: Usage = {
     inputTokens: totals.inputTokens - earlier.inputTokens,
     cachedInputTokens: totals.cachedInputTokens - earlier.cachedInputTokens,
     outputTokens: totals.outputTokens - earlier.outputTokens,
+    ...(totals.thinkingTokens === undefined ? {} : { thinkingTokens: totals.thinkingTokens - (earlier.thinkingTokens ?? 0) }),
   };
-  return d.inputTokens < 0 || d.cachedInputTokens < 0 || d.outputTokens < 0 ? undefined : d;
+  return Object.values(d).some((n) => n < 0) ? undefined : d;
 }
 
-/** One Codex output item that isn't the reply itself, as a tool call. Reasoning and warnings aren't tool calls. */
-function codexToolCall(item: Record<string, any>): ToolCall | null {
-  const { id: _id, type, status, ...rest } = item;
-  const failed = status === 'failed' || status === 'declined';
-  switch (type) {
-    case 'agent_message':
-    case 'reasoning':
-    case 'error':
-      return null;
-    case 'mcp_tool_call': {
-      const error = item.error ? toolText(item.error.message ?? item.error) : failed ? String(status) : undefined;
-      return toolCall(String(item.tool ?? 'tool'), { input: toolText(item.arguments), output: error ? undefined : toolText(item.result?.content ?? item.result), error });
-    }
-    case 'command_execution': {
-      const code = typeof item.exit_code === 'number' ? item.exit_code : undefined;
-      const error = failed || (code !== undefined && code !== 0) ? `exit code ${code ?? '?'} (${status ?? 'failed'})` : undefined;
-      return toolCall('shell command', { input: toolText(item.command), output: toolText(item.aggregated_output), error });
-    }
-    case 'web_search':
-      return toolCall('web search', { input: toolText(item.query) });
-    case 'file_change':
-      return toolCall('file change', { input: toolText(item.changes), error: failed ? String(status) : undefined });
-    default: {
-      // e.g. {"type":"tool_call","tool":"exec"}: Codex's JavaScript tool, reported by name only (0.178).
-      const { tool, ...others } = rest;
-      const name = typeof tool === 'string' && tool ? tool : String(type ?? 'unknown item');
-      return toolCall(name, { input: Object.keys(others).length ? toolText(others) : undefined, error: failed ? String(status) : undefined });
-    }
-  }
-}
-
-/** Reads `codex exec --json` output. `usage` is as Codex reports it: running totals for the thread. */
-export function parseCodexOutput(lines: string[], code: number | null, stderr: string): Parsed & { threadId?: string } {
-  const texts: string[] = [];
-  const calls: ToolCall[] = [];
-  let threadId: string | undefined;
-  let usage: Usage | undefined;
-  let failure: string | undefined;
-  for (const ev of parseJsonLines(lines)) {
-    if (ev.type === 'thread.started' && typeof ev.thread_id === 'string') threadId = ev.thread_id;
-    else if (ev.type === 'item.completed' && ev.item && typeof ev.item === 'object') {
-      if (ev.item.type === 'agent_message') {
-        if (typeof ev.item.text === 'string') texts.push(ev.item.text);
-      } else {
-        const call = codexToolCall(ev.item);
-        if (call) calls.push(call);
-      }
-    } else if (ev.type === 'turn.completed' && ev.usage) {
-      usage = {
-        inputTokens: Number(ev.usage.input_tokens ?? 0),
-        cachedInputTokens: Number(ev.usage.cached_input_tokens ?? 0),
-        outputTokens: Number(ev.usage.output_tokens ?? 0) + Number(ev.usage.reasoning_output_tokens ?? 0),
-      };
-    } else if (ev.type === 'turn.failed') failure = String(ev.error?.message ?? 'turn failed');
-    else if (ev.type === 'error') failure = String(ev.message ?? 'error');
-  }
-  if (failure) return { error: `Codex reported an error: ${failure}`, threadId };
-  if (texts.length === 0) return { error: `Codex exited (code ${code}) without a reply. ${tail(stderr)}`.trim(), threadId };
-  // Codex doesn't say which tools the model had, so `available` stays unset.
-  return { text: texts.join('\n\n'), usage, threadId, tools: { calls } };
-}
-
-// ---------------------------------------------------------------------------
-// Echo: no process and no tokens. For trying the board's controls.
+// ---- Echo: no process and no tokens, for trying the board's controls -----------
 
 export class EchoAgent implements Agent {
   readonly kind = 'echo' as const;
@@ -483,7 +249,7 @@ export class EchoAgent implements Agent {
     this.delayMs = delayMs;
   }
 
-  async send(input: string, signal: AbortSignal): Promise<TurnResult> {
+  async send(input: string, { signal }: Turn): Promise<TurnResult> {
     const started = Date.now();
     await new Promise<void>((resolve, reject) => {
       if (signal.aborted) return reject(new AbortedError());
@@ -501,7 +267,7 @@ export class EchoAgent implements Agent {
     const lastLine = input.trim().split(/\r?\n/).pop() ?? '';
     return {
       text: `Echo turn ${this.turn}: I received ${input.length} characters. The last line was: "${lastLine}"`,
-      usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
+      usage: ZERO_USAGE,
       model: 'echo',
       argv: [],
       rawLines: [],

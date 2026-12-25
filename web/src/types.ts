@@ -1,12 +1,13 @@
 // The page uses the server's own types, so both sides agree on every shape.
+import type { Piece, ToolCall } from '../../src/agents.ts';
 import type { ArchivedLog, ArchivedEntry, ArchiveSummary } from '../../src/archive.ts';
-import type { RoomSnapshot, RoomSummary } from '../../src/board.ts';
+import type { LivePieces, RoomSnapshot, RoomSummary } from '../../src/board.ts';
 import type { AgentInfo } from '../../src/config.ts';
 import type { AppState, KnownSession } from '../../src/http.ts';
 import type { Preview, Setup, Target } from '../../src/install.ts';
 import type { Entry, Participant } from '../../src/room.ts';
 
-export type { AgentInfo, AppState, ArchivedEntry, ArchivedLog, ArchiveSummary, Entry, KnownSession, Participant, Preview, RoomSnapshot, RoomSummary, Setup, Target };
+export type { AgentInfo, AppState, ArchivedEntry, ArchivedLog, ArchiveSummary, Entry, KnownSession, LivePieces, Participant, Piece, Preview, RoomSnapshot, RoomSummary, Setup, Target, ToolCall };
 
 export type Summary = RoomSummary | ArchiveSummary;
 export type View = RoomSnapshot | ArchivedLog;

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Observed } from '../../src/room.ts';
 import { doing, type Doing } from '../../src/tools.ts';
-import type { AppState, KnownSession, ParticipantView, RoomSnapshot } from './types.ts';
+import type { AppState, Entry, KnownSession, ParticipantView, RoomSnapshot } from './types.ts';
 
 export const fmtTime = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -12,6 +12,23 @@ export function fmtWhen(iso: string): string {
 }
 
 export const fmtNum = (n: number) => Number(n).toLocaleString();
+
+/** What a turn took, from the entry that ends it. */
+export function turnFacts({ usage: u, cut, durationMs, model }: Entry): string[] {
+  return [
+    ...(u && (u.inputTokens || u.outputTokens)
+      ? [
+          `in ${fmtNum(u.inputTokens)} tokens${u.cachedInputTokens ? ` (${fmtNum(u.cachedInputTokens)} cached)` : ''}`,
+          `out ${fmtNum(u.outputTokens)}${u.thinkingTokens ? ` (${fmtNum(u.thinkingTokens)} thinking)` : ''}`,
+          ...(u.costUsd ? [`$${u.costUsd.toFixed(4)} at API prices`] : []),
+        ]
+      : cut !== undefined
+        ? ['tokens unknown']
+        : []),
+    ...(durationMs === undefined ? [] : [`${(durationMs / 1000).toFixed(1)} s`]),
+    ...(model ? [model] : []),
+  ];
+}
 
 export const quoteArg = (a: string) => (a === '' ? '""' : /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
 

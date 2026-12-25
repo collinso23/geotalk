@@ -35,8 +35,8 @@ export function RoomList({ summaries, selected, onSelect }: { summaries: Summary
       )}
       <details className="extras">
         <summary>What this board can't see</summary>
-        <p className="hint">Each agent CLI adds its own system prompt, tool definitions and your user-level settings and memory before your text. Those aren't shown or logged.</p>
-        <p className="hint">Talk-only: tools are turned off as far as each CLI allows. The exact flags are in every log, and each reply shows the exact input it was sent.</p>
+        <p className="hint">Claude Code and Codex each add their own system prompt and a few tool definitions before your text. Those aren't shown or logged. Of an agent's thinking, you see only what its program shows.</p>
+        <p className="hint">Agents geotalk runs can only talk. Files, commands, the web, and your own settings, instructions and tools are switched off for them. Geotalk checks each version of Claude Code and Codex before it runs it. The exact options are in every log.</p>
       </details>
     </nav>
   );

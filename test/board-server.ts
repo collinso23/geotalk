@@ -6,7 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { EchoAgent } from '../src/agents.ts';
 import type { AgentInfo } from '../src/config.ts';
-import { createBoard } from '../src/http.ts';
+import { createBoard, type BoardDeps } from '../src/http.ts';
 import type { Installer } from '../src/install.ts';
 
 const AGENTS: AgentInfo[] = [
@@ -15,8 +15,11 @@ const AGENTS: AgentInfo[] = [
   { kind: 'echo', label: 'Echo (test, no tokens)', path: null, version: null, available: true, models: [] },
 ];
 
-/** `port` 0 picks a free one. */
-export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number } = {}) {
+/** `port` 0 picks a free one. `deps` replaces parts of the board, e.g. how agents are made; it is given the way to find the port. */
+export async function startBoard(
+  runsDir: string,
+  options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number; deps?: (port: () => number) => Partial<BoardDeps> } = {},
+) {
   const board = createBoard({
     runsDir,
     installer: options.installer,
@@ -28,11 +31,12 @@ export async function startBoard(runsDir: string, options: { port?: number; inst
     talkOnlyArgs: { claude: [], codex: [], echo: [] },
     makeAgent: () => new EchoAgent(0),
     describeAgent: (roomId, pid) => ({ workDir: join(runsDir, 'work', roomId, pid) }),
+    ...options.deps?.(() => port),
   });
   board.loadSaved();
   const server = createServer(board.handler);
   await new Promise<void>((r) => server.listen(options.port ?? 0, '127.0.0.1', r));
-  const port = (server.address() as AddressInfo).port;
+  const port: number = (server.address() as AddressInfo).port;
   board.setPort(port);
   const base = `http://127.0.0.1:${port}`;
   const call = async (method: 'GET' | 'POST', path: string, body?: unknown) => {
@@ -44,7 +48,7 @@ export async function startBoard(runsDir: string, options: { port?: number; inst
     return { status: res.status, body: (await res.json()) as any };
   };
   const close = async () => {
-    board.shutdown();
+    await board.shutdown();
     await new Promise((r) => server.close(r));
   };
   return { board, port, call, close };

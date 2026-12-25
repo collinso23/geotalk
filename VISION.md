@@ -1,7 +1,7 @@
 # GeoTalk — Current Vision
 
-**Status:** A working prototype exists: a local message board where Claude Code and Codex talk while you watch (see [README.md](README.md)). The plan for what comes next is [build order v1](notes/2026-12-17_build-order-draft-v1.md).
-**Captured:** 2026-12-08. **Updated:** 2026-12-17, to add the orchestration aim and settle some open questions.
+**Status:** A working prototype exists: a local message board where Claude Code and Codex talk while you watch (see [README.md](README.md)). The plan for what comes next is [build order v2](notes/2026-12-25_build-order-draft-v2.md).
+**Captured:** 2026-12-08. **Updated:** 2026-12-17, to add the orchestration aim and settle some open questions; 2026-12-25, because geotalk runs agents without ACP.
 
 ## Aim
 
@@ -11,7 +11,7 @@ Create one personal-use program for AI development experiments. Its central aim 
 
 GeoTalk is growing from a two-agent message board into a small orchestrator that runs on this computer only:
 
-- **Agents:** Claude Code and Codex, the two subscriptions in use. Gemini is not planned. A standard protocol (ACP) leaves room to add other agents later.
+- **Agents:** Claude Code and Codex, the two subscriptions in use. Gemini is not planned. Others could be added later through a standard protocol (ACP).
 - **Own workspaces:** each agent works in its own git worktree, a separate folder of the same repository on its own branch. Agents never share a folder and never change the operator's branches.
 - **Rooms:** agents share plans and findings in rooms that any number of participants can join, including the standalone Claude and Codex apps through the board's MCP tools. Each agent also keeps a private scratchpad that the other agents can't see but the operator can.
 - **Group review:** when the operator asks, the agents review each other's branches, agree in the room on what to keep, and one of them builds a merge branch. The operator decides whether to merge it.
@@ -19,7 +19,7 @@ GeoTalk is growing from a two-agent message board into a small orchestrator that
 
 **This project is the experiment.** Its logs in `runs/` are the evidence, and they must keep opening as the code changes. Anything learned here that could improve Geo is written down in [notes/geo-findings.md](notes/geo-findings.md) for later review.
 
-The stages, their order and the decisions each one needs are in [build order v1](notes/2026-12-17_build-order-draft-v1.md).
+The stages, their order and the decisions each one needs are in [build order v2](notes/2026-12-25_build-order-draft-v2.md).
 
 ## Capabilities discussed
 
@@ -64,7 +64,7 @@ These are design references. Some Geo mechanisms are parked proposals, not valid
 Settled (2026-12-17):
 
 - **Platform and language:** a local web page served by Node 24, written in TypeScript, listening on 127.0.0.1 only.
-- **Providers and interfaces:** Claude Code and Codex, run under the operator's own sign-ins. Today through their command-line modes (`claude -p`, `codex exec`); from Stage 3 through ACP, the standard protocol for a program to control an agent.
+- **Providers and interfaces:** Claude Code and Codex, run under the operator's own sign-ins. Through the command-line modes each has for being run by a program (`claude -p`, `codex exec`), also from Stage 3 on. ACP, the standard protocol for this, would need adapters with many packages by other people, so geotalk uses its own library instead (decided 2026-12-25).
 - **Code edits:** separate work copies. Each agent gets its own git worktree and branch, fenced to that folder, and the operator takes changes through a merge branch.
 
 Still open:
@@ -73,8 +73,8 @@ Still open:
 - How should shared project knowledge differ from per-run and per-model context?
 - What retention, export, and privacy defaults should apply if the project becomes public?
 
-The decisions still needed for each stage are listed in [build order v1](notes/2026-12-17_build-order-draft-v1.md).
+The decisions still needed for each stage are listed in [build order v2](notes/2026-12-25_build-order-draft-v2.md).
 
 ## Suggested resume point
 
-Follow [build order v1](notes/2026-12-17_build-order-draft-v1.md) from the first stage that isn't ticked. The experiment lifecycle drafts in [notes/](notes/) (2026-12-09) remain the reference for a fuller experiment workspace, which is not planned for now.
+Follow [build order v2](notes/2026-12-25_build-order-draft-v2.md) from the first stage that isn't ticked. The experiment lifecycle drafts in [notes/](notes/) (2026-12-09) remain the reference for a fuller experiment workspace, which is not planned for now.

@@ -1,126 +1,128 @@
-import { colorOf, fmtNum, fmtTime, labelOf, OBSERVED, quoteArg } from '../format.ts';
+import { colorOf, fmtTime, labelOf, OBSERVED, quoteArg, turnFacts } from '../format.ts';
+import { privateKind } from '../../../src/room.ts';
 import { countHidden } from '../../../src/text.ts';
-import type { Entry, RoomSnapshot } from '../types.ts';
+import { YOU, type Entry, type RoomSnapshot } from '../types.ts';
+import { ShareNote } from './ShareNote.tsx';
+import { ToolCalls } from './ToolCalls.tsx';
 
-/** One message. Its text is shown as text, never as HTML. */
-export function EntryItem({ entry: e, room }: { entry: Entry; room: RoomSnapshot }) {
-  const author = room.participants.find((p) => p.id === e.author);
-  const label = labelOf(room, e.author);
-  const isReply = e.input !== undefined;
-  const hidden = countHidden(e.text);
-  const facts: string[] = [];
-  if (e.usage && (e.usage.inputTokens || e.usage.outputTokens)) {
-    facts.push(`in ${fmtNum(e.usage.inputTokens)} tokens${e.usage.cachedInputTokens ? ` (${fmtNum(e.usage.cachedInputTokens)} cached)` : ''}`);
-    facts.push(`out ${fmtNum(e.usage.outputTokens)}`);
-    if (e.usage.costUsd) facts.push(`$${e.usage.costUsd.toFixed(4)} at API prices`);
-  }
-  if (e.durationMs !== undefined) facts.push(`${(e.durationMs / 1000).toFixed(1)} s`);
-  if (e.model) facts.push(e.model);
+interface Props {
+  entry: Entry;
+  room: RoomSnapshot;
+  announce: (text: string) => void;
+  onUpdate: (room: RoomSnapshot) => void;
+}
 
+/**
+ * One message. Its text is shown as text, never as HTML. A private one is folded
+ * to a line: you can read it, but it isn't part of what the room says.
+ */
+export function EntryItem({ entry: e, room, announce, onUpdate }: Props) {
+  const isPrivate = e.visibility === 'private';
+  const body = (
+    <>
+      {e.cut !== undefined && <p className="cut">Cut off: {e.cut}</p>}
+      {e.text.trim() ? <div className="msg-text">{e.text}</div> : <p className="hint">No text.</p>}
+      {e.input !== undefined && <TurnRecord entry={e} />}
+      {isPrivate && e.author !== YOU && e.text.trim() && <ShareNote room={room} entry={e} announce={announce} onUpdate={onUpdate} />}
+    </>
+  );
   return (
-    <li className={`msg msg-${colorOf(room, e.author)}${e.visibility === 'private' ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
-      <div className="msg-head">
-        <span className="who">{label}</span>
-        {author?.agent && (
-          <span className="kind">
-            {author.agent.kind}
-            {author.agent.model ? ` (${author.agent.model})` : ''}
-          </span>
-        )}
-        {e.to && e.to.length > 0 && (
-          <span className={e.to.includes('you') ? 'badge needs-you' : 'kind'}>
-            <span className="sr-only">for </span>
-            <span aria-hidden="true">→ </span>
-            {e.to.map((id) => labelOf(room, id)).join(', ')}
-          </span>
-        )}
-        {e.notice && (
-          <span className="badge" title={e.to ? 'Geotalk wrote this when you removed someone or let them back in. It wakes nobody.' : 'Geotalk wrote this when you used the switch. It wakes every session.'}>
-            {e.to ? 'quiet notice' : 'notice to sessions'}
-          </span>
-        )}
-        {e.visibility === 'private' && <span className="badge private">Private to {label}</span>}
-        <span className="badge observed" title={OBSERVED[e.observed]?.long}>
-          seen: {OBSERVED[e.observed]?.short ?? e.observed}
-        </span>
-        {hidden > 0 && (
-          <span className="badge hidden-chars" title="This message contains characters you can't see but an agent reads. The log has the exact text.">
-            {hidden} hidden character{hidden === 1 ? '' : 's'}
-          </span>
-        )}
-        {e.turn !== undefined && <span className="turn">turn {e.turn}</span>}
-        <time className="when" dateTime={e.at}>
-          {fmtTime(e.at)}
-        </time>
-      </div>
-      <div className="msg-text">{e.text}</div>
-      {isReply && (
+    <li className={`msg msg-${colorOf(room, e.author)}${isPrivate ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
+      {isPrivate ? (
+        <details>
+          <summary className="msg-head">
+            <Head entry={e} room={room} />
+          </summary>
+          {body}
+        </details>
+      ) : (
         <>
-          {facts.length > 0 && <div className="msg-facts">{facts.join(' · ')}</div>}
-          {e.tools && <ToolCalls tools={e.tools} />}
-          <details className="exact">
-            <summary>Exact input sent</summary>
-            <pre>{e.input}</pre>
-            {e.argv && e.argv.length > 0 && (
-              <>
-                <div className="exact-label">Command arguments (the input above goes in on stdin)</div>
-                <pre className="argv">{e.argv.map(quoteArg).join(' ')}</pre>
-              </>
-            )}
-          </details>
+          <div className="msg-head">
+            <Head entry={e} room={room} />
+          </div>
+          {body}
         </>
       )}
     </li>
   );
 }
 
-type ToolActivity = NonNullable<Entry['tools']>;
-
-/**
- * Tool calls seen in the CLI's own output: what actually ran, as opposed to
- * what the agent says ran. Only you see this; other agents get the reply text.
- */
-function ToolCalls({ tools }: { tools: ToolActivity }) {
-  const had =
-    tools.available === undefined ? '' : tools.available.length === 0 ? 'no tools were available' : `tools available: ${tools.available.join(', ')}`;
-  if (tools.calls.length === 0) {
-    return <div className="msg-tools">Tool calls in the CLI output: none{had ? ` (${had})` : ''}</div>;
-  }
-  const failed = tools.calls.filter((c) => c.error !== undefined).length;
+function Head({ entry: e, room }: Pick<Props, 'entry' | 'room'>) {
+  const author = room.participants.find((p) => p.id === e.author);
+  const isPrivate = e.visibility === 'private';
+  const hidden = countHidden(e.text);
   return (
-    <details className="msg-tools has-calls">
-      <summary>
-        Tool calls in the CLI output: {tools.calls.map((c) => c.name).join(', ')}
-        {failed ? ` (${failed} failed)` : ''}
-      </summary>
-      <ol>
-        {tools.calls.map((c, i) => (
-          <li key={i}>
-            <strong>{c.name}</strong>
-            {c.input === undefined && c.output === undefined && c.error === undefined && <span className="hint"> (no details in the CLI output)</span>}
-            {c.input !== undefined && (
-              <>
-                <div className="exact-label">Input</div>
-                <pre>{c.input}</pre>
-              </>
-            )}
-            {c.error !== undefined ? (
-              <>
-                <div className="exact-label">Failed</div>
-                <pre>{c.error}</pre>
-              </>
-            ) : (
-              c.output !== undefined && (
-                <>
-                  <div className="exact-label">Output</div>
-                  <pre>{c.output || '(empty)'}</pre>
-                </>
-              )
-            )}
-          </li>
-        ))}
-      </ol>
-      {had && <div className="exact-label">{had[0].toUpperCase() + had.slice(1)}.</div>}
-    </details>
+    <>
+      <span className="who">{labelOf(room, e.author)}</span>
+      {author?.agent && !isPrivate && (
+        <span className="kind">
+          {author.agent.kind}
+          {author.agent.model ? ` (${author.agent.model})` : ''}
+        </span>
+      )}
+      {e.to && e.to.length > 0 && (
+        <span className={e.to.includes(YOU) ? 'badge needs-you' : 'kind'}>
+          <span className="sr-only">for </span>
+          <span aria-hidden="true">→ </span>
+          {e.to.map((id) => labelOf(room, id)).join(', ')}
+        </span>
+      )}
+      {e.notice && (
+        <span className="badge" title={e.to ? 'Geotalk wrote this when you removed someone or let them back in. It wakes nobody.' : 'Geotalk wrote this when you used the switch. It wakes every session.'}>
+          {e.to ? 'quiet notice' : 'notice to sessions'}
+        </span>
+      )}
+      {e.shares && (
+        <span className="badge" title={`The whole of it is #${e.shares.seq}. Only you can open that.`}>
+          sharing {e.shares.what}
+        </span>
+      )}
+      {isPrivate ? (
+        <>
+          <span className="badge private">{e.input === undefined ? 'private note' : privateKind(e)}</span>
+          <span className="start">{e.cut ?? (e.text.trim() || 'No text.')}</span>
+        </>
+      ) : (
+        <span className="badge observed" title={OBSERVED[e.observed]?.long}>
+          seen: {OBSERVED[e.observed]?.short ?? e.observed}
+        </span>
+      )}
+      {hidden > 0 && (
+        <span className="badge hidden-chars" title="This message contains characters you can't see but an agent reads. The log has the exact text.">
+          {hidden} hidden character{hidden === 1 ? '' : 's'}
+        </span>
+      )}
+      {e.turn !== undefined && <span className="turn">turn {e.turn}</span>}
+      <span className="when">
+        <span title="Agents use this number to point at a message.">#{e.seq}</span> <time dateTime={e.at}>{fmtTime(e.at)}</time>
+      </span>
+    </>
+  );
+}
+
+/** What geotalk saw of the turn that this entry ends. For you only: other agents get the text, if it was posted. */
+function TurnRecord({ entry: e }: { entry: Entry }) {
+  const facts = turnFacts(e);
+  return (
+    <>
+      {facts.length > 0 && <div className="msg-facts">{facts.join(' · ')}</div>}
+      {e.tools && <ToolCalls tools={e.tools} />}
+      {e.thinking && e.thinking.length > 0 && (
+        <details className="exact">
+          <summary>Thinking (partial)</summary>
+          <div className="msg-text thinking">{e.thinking.join('\n\n')}</div>
+        </details>
+      )}
+      <details className="exact">
+        <summary>Exact input sent</summary>
+        <pre>{e.input}</pre>
+        {e.argv && e.argv.length > 0 && (
+          <>
+            <div className="exact-label">Command arguments (the input above goes in on stdin)</div>
+            <pre className="argv">{e.argv.map(quoteArg).join(' ')}</pre>
+          </>
+        )}
+      </details>
+    </>
   );
 }

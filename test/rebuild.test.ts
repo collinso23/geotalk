@@ -142,6 +142,15 @@ test('rooms of every shape are rebuilt from their own log files', async () => {
       await b.settled();
       b.readAs('watcher');
     },
+    'an agent with tools: notes, a cut-off turn, and a shared part': async (b) => {
+      b.join({ kind: 'claude' });
+      b.post(YOU, 'Go');
+      await b.settled();
+      b.resume();
+      await b.settled();
+      b.share(2, 'My');
+      await b.settled();
+    },
     'three agents and a subagent': async (b) => {
       for (let i = 0; i < 3; i++) b.join({ kind: 'echo' });
       b.join({ kind: 'echo', parent: 'B', label: 'b' });
@@ -151,9 +160,23 @@ test('rooms of every shape are rebuilt from their own log files', async () => {
   };
   for (const [name, act] of Object.entries(shapes)) {
     const file = join(dir, `${name.replace(/\W+/g, '-')}.jsonl`);
-    const hooks = (log: JsonlLog): Hooks => ({ log, onChange: () => {}, makeAgent: (p) => new FakeAgent(p.id) });
-    const b = BoardRoom.create(name, { settings: { turnLimit: 6, announceLabels: true } }, hooks(new JsonlLog(file)));
+    const hooks = (log: JsonlLog): Hooks => ({
+      log,
+      onChange: () => {},
+      describeAgent: (_id, kind) => (kind === 'claude' ? { tools: ['post_message', 'read_messages'] } : {}),
+      makeAgent: (p) => {
+        const agent = new FakeAgent(p.id);
+        if (p.agent?.tools) {
+          agent.failOn = 1;
+          agent.extra = { thinking: ['Hm.'], usage: { inputTokens: 5, cachedInputTokens: 0, outputTokens: 3, thinkingTokens: 1 } };
+          agent.during = ({ key }) => void (b.toolCall(key) && b.postInTurn('My note', 'private'));
+        }
+        return agent;
+      },
+    });
+    const b: BoardRoom = BoardRoom.create(name, { settings: { turnLimit: 6, announceLabels: true } }, hooks(new JsonlLog(file)));
     await act(b);
+    if (name.startsWith('an agent with tools')) assert.deepEqual(b.room.entries.map((e) => e.cut ?? e.shares?.what ?? e.text), ['Go', 'My note', 'A broke', 'My note', 'A reply 2', "part of Agent A's note", 'My note', 'A reply 3']);
     const { events, skipped } = readLog(file);
     assert.equal(skipped, 0);
     const r = BoardRoom.restore(name, events, hooks(new JsonlLog(file)));

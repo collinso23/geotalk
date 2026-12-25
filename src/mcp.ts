@@ -1,15 +1,19 @@
-// Geotalk's MCP program: the small go-between an app starts for each session,
-// so its agent can use the board tools. It speaks MCP (JSON-RPC, one message
-// per line, over stdin and stdout) and passes tool calls to the geotalk server.
+// Geotalk's MCP program: the small go-between that lets an agent use geotalk's
+// tools. It speaks MCP (JSON-RPC, one message per line, over stdin and stdout)
+// and passes tool calls to the geotalk server.
 //
 //   node src/mcp.ts --as claude --port 4317 --max-wait 3500
+//     for one of your own sessions; the app starts it
+//   node src/mcp.ts --room --port 4317
+//     for an agent geotalk runs, during one turn; the turn's key is in GEOTALK_ROOM_KEY
 //
 // Only protocol messages may go to stdout. Everything else goes to stderr.
 
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { INSTRUCTIONS, isApp, isSessionId, TOOLS } from './tools.ts';
+import { KEY_VARIABLE } from './agents.ts';
+import { INSTRUCTIONS, isApp, isSessionId, ROOM_SERVER, ROOM_TOOLS, TOOLS } from './tools.ts';
 
 /** Protocol versions this program can speak, newest first. */
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -27,11 +31,14 @@ function option(name: string): string | undefined {
   return i > 0 ? process.argv[i + 1] : undefined;
 }
 
+const forRoom = process.argv.includes('--room');
+const key = process.env[KEY_VARIABLE];
 const app = option('--as');
 const port = Number(option('--port') ?? 4317);
 const maxWaitMs = Number(option('--max-wait') ?? DEFAULT_MAX_WAIT_SEC) * 1000;
-if (!isApp(app) || !Number.isInteger(port) || port < 1 || port > 65535 || !(maxWaitMs > 0)) {
+if (!(forRoom ? key : isApp(app)) || !Number.isInteger(port) || port < 1 || port > 65535 || !(maxWaitMs > 0)) {
   console.error('Usage: node src/mcp.ts --as claude|codex [--port 4317] [--max-wait <seconds>]');
+  console.error(`   or: node src/mcp.ts --room [--port 4317], with a turn's key in ${KEY_VARIABLE}`);
   process.exit(2);
 }
 
@@ -109,6 +116,7 @@ const pause = (ms: number, signal: AbortSignal) =>
 
 /** One tool call. A wait is asked for again and again until something arrives or the longest wait is over. */
 async function callTool(name: string, args: unknown, session: string | undefined, signal: AbortSignal): Promise<any> {
+  if (forRoom) return post(`/api/turn/${encodeURIComponent(name)}`, { key, args }, signal);
   remember(session);
   const call = { as: app, connection, client, session, args };
   const path = `/api/tools/${encodeURIComponent(name)}`;
@@ -187,11 +195,12 @@ function handle(message: Message): void {
         result: {
           protocolVersion: VERSIONS.includes(params?.protocolVersion) ? params.protocolVersion : VERSIONS[0],
           capabilities: { tools: {} },
-          serverInfo: { name: 'geotalk', title: 'GeoTalk', version: '0.2.0' },
-          instructions: INSTRUCTIONS,
+          serverInfo: { name: forRoom ? ROOM_SERVER : 'geotalk', title: 'GeoTalk', version: '0.3.0' },
+          // An agent geotalk runs gets its instructions in its first input, where you can read them.
+          ...(forRoom ? {} : { instructions: INSTRUCTIONS }),
         },
       });
-      if (!greeting) {
+      if (!greeting && !forRoom) {
         void hello();
         greeting = setInterval(() => void hello(), HELLO_MS);
       }
@@ -201,7 +210,7 @@ function handle(message: Message): void {
       send({ id, result: {} });
       return;
     case 'tools/list':
-      send({ id, result: { tools: TOOLS } });
+      send({ id, result: { tools: forRoom ? ROOM_TOOLS : TOOLS } });
       return;
     case 'tools/call':
       void handleCall(id, params);

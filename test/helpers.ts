@@ -2,7 +2,7 @@
 // room set up with them. Fake agents call no model and cost no usage.
 
 import assert from 'node:assert/strict';
-import { AbortedError, AgentError, type Agent, type TurnResult } from '../src/agents.ts';
+import { AbortedError, AgentError, type Agent, type Turn, type TurnResult } from '../src/agents.ts';
 import { BoardRoom, type Hooks } from '../src/board.ts';
 
 /** A scripted agent: replies "<name> reply <n>", or waits until released when `hold` is set. */
@@ -12,6 +12,8 @@ export class FakeAgent implements Agent {
   inputs: string[] = [];
   hold = false;
   failOn = 0;
+  /** What it does in a turn before it replies, e.g. use geotalk's tools with the turn's key. */
+  during: (turn: Turn, n: number) => void = () => {};
   /** Added to every result, e.g. usage or tool activity. */
   extra: Partial<TurnResult> = {};
   private release: (() => void) | null = null;
@@ -20,10 +22,11 @@ export class FakeAgent implements Agent {
     this.name = name;
   }
 
-  send(input: string, signal: AbortSignal): Promise<TurnResult> {
+  send(input: string, turn: Turn): Promise<TurnResult> {
     this.inputs.push(input);
     const n = this.inputs.length;
     return new Promise((resolve, reject) => {
+      this.during(turn, n);
       const finish = () => {
         if (this.failOn === n) {
           reject(new AgentError(`${this.name} broke`, { argv: [], rawLines: [], stderr: 'boom', durationMs: 1 }));
@@ -31,7 +34,7 @@ export class FakeAgent implements Agent {
           resolve({ text: `${this.name} reply ${n}`, sessionId: `${this.name}-session`, argv: ['x'], rawLines: [], stderr: '', durationMs: 1, ...this.extra });
         }
       };
-      signal.addEventListener('abort', () => reject(new AbortedError()), { once: true });
+      turn.signal.addEventListener('abort', () => reject(new AbortedError()), { once: true });
       if (this.hold) this.release = finish;
       else setImmediate(finish);
     });
@@ -61,8 +64,11 @@ export function msgs(...pairs: string[]): string {
 
 export type Recorded = { type: string; data: Record<string, any> };
 
-/** A room with you and echo agents (A and B unless `order` says otherwise), each backed by a FakeAgent. */
-export function setup(o: { turnLimit?: number; announceLabels?: boolean; briefs?: Record<string, string>; order?: string[] } = {}) {
+/**
+ * A room with you and echo agents (A and B unless `order` says otherwise), each
+ * backed by a FakeAgent. With `tools`, they have geotalk's tools in their turns.
+ */
+export function setup(o: { turnLimit?: number; announceLabels?: boolean; briefs?: Record<string, string>; order?: string[]; tools?: boolean; anonymous?: boolean } = {}) {
   const order = o.order ?? ['A', 'B'];
   const agents: Record<string, FakeAgent> = {};
   const events: Recorded[] = [];
@@ -71,17 +77,27 @@ export function setup(o: { turnLimit?: number; announceLabels?: boolean; briefs?
     onChange: () => {},
     newCode: () => CODE,
     makeAgent: (p) => (agents[p.id] ??= new FakeAgent(p.id)),
+    ...(o.tools ? { describeAgent: () => ({ tools: ['post_message', 'read_messages'] }) } : {}),
   };
   for (const id of order) agents[id] = new FakeAgent(id);
   const b = BoardRoom.create(
     't1',
     {
-      settings: { turnLimit: o.turnLimit ?? 4, announceLabels: o.announceLabels ?? true },
-      agents: order.map((id) => ({ kind: 'echo' as const, id, brief: o.briefs?.[id] ?? '' })),
+      settings: { turnLimit: o.turnLimit ?? 4, announceLabels: o.announceLabels ?? true, anonymous: o.anonymous ?? false },
+      agents: order.map((id) => ({ kind: 'echo' as const, ...(o.anonymous ? {} : { id }), brief: o.briefs?.[id] ?? '' })),
     },
     hooks,
   );
   return { b, agents, events, hooks };
+}
+
+/** Waits on another process, so by the clock (until() below only waits for work in this one). */
+export async function eventually(cond: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    assert.ok(Date.now() < end, 'condition never became true');
+    await new Promise((r) => setTimeout(r, 20));
+  }
 }
 
 const tick = () => new Promise((r) => setImmediate(r));

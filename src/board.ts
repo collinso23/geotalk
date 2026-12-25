@@ -2,23 +2,32 @@
 // this runs the ones geotalk starts itself (agents A, B, C…, and subagents).
 // The others (standalone apps, test fakes) post and read through the routes.
 //
-// Agents take turns in the order they joined. After each reply the next turn
+// Agents take turns in the order they joined. After each turn the next one
 // goes to the next agent in that order that has something new to read. When no
 // agent has anything new, the room is "waiting", and any post wakes it.
+//
+// During its turn an agent can post and keep private notes with geotalk's
+// tools. Each turn then ends with one entry that holds the agent's closing text
+// and the record of the turn. That text goes to the room only if the agent used
+// none of the tools: otherwise it could give away a private note.
 //
 // What each agent receives is built here (buildInput) and recorded exactly,
 // so the page can show the text that was sent, not a cleaned-up version.
 
 import { randomBytes } from 'node:crypto';
-import { AbortedError, AgentError, type Agent, type AgentKind, type AgentResume, type Usage } from './agents.ts';
+import { AbortedError, AgentError, recordOf, type Agent, type AgentKind, type AgentResume, type Piece, type Usage } from './agents.ts';
 import {
   ANONYMOUS_NOTE,
   checkText,
   checkTitle,
   firstChars,
-  LOG_FORMAT, REMOVED_NOTE,
+  LOG_FORMAT,
+  MAX_TURN_POSTS,
+  privateKind,
+  REMOVED_NOTE,
   Room,
   RoomError,
+  TOOLS_NOTE,
   YOU,
   type AgentRecord,
   type Entry,
@@ -69,10 +78,11 @@ export const PEOPLE_NOTICE = {
   returned: (name: string) => `The Mediator let ${name} back into this room. This notice needs no reply.`,
 };
 
-/** Extras on a post: who should answer, and which connection it came through. */
+/** Extras on a post: who should answer, which connection it came through, and whose private text it shares. */
 export interface PostOptions {
   to?: string[];
   connection?: string;
+  shares?: Entry['shares'];
 }
 
 /** An agent for geotalk to run, as asked for when creating a room or adding one. */
@@ -101,6 +111,8 @@ export interface GuestSpec {
 export interface Hooks {
   log: EventLog;
   onChange: (r: BoardRoom) => void;
+  /** The turn in progress has a new piece (see BoardRoom.live). Nothing else changed. */
+  onLive?: (r: BoardRoom) => void;
   /** `resume` is set when continuing an agent session recorded in the log. */
   makeAgent: (participant: Participant, resume?: AgentResume) => Agent;
   /** Where and how the agent runs (path, version, flags, work folder), recorded when it joins. */
@@ -109,10 +121,32 @@ export interface Hooks {
   newCode?: () => string;
 }
 
+/** The turn in progress. */
+interface ActiveTurn {
+  participant: string;
+  turn: number;
+  input: string;
+  startedAt: string;
+  /** What the agent has done so far. */
+  pieces: Piece[];
+  /** Good for geotalk's tools until the turn ends. It is never logged, and never leaves geotalk except to the agent's tool server. */
+  key: string;
+  /** How often the agent has posted to the room. */
+  posts: number;
+  /** Whether it called one of geotalk's tools, also in vain. */
+  usedTools: boolean;
+  /** Up to where the agent has had everything: its input, and what it read since. */
+  seen: number;
+  controller: AbortController;
+  /** Set when its program is being ended early. A tool call can still arrive then. */
+  over?: true;
+}
+
 /** Statuses from which you may resume. */
 const HALTED: Status[] = ['paused', 'finished', 'failed'];
 /** Statuses in which you may post. */
 const YOU_MAY_POST: Status[] = ['waiting', ...HALTED];
+const SERVER_STOPPED = 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.';
 const WAITING_REASON = 'Nothing new for any agent. A post continues the room.';
 
 export class BoardRoom {
@@ -132,9 +166,11 @@ export class BoardRoom {
   /** Each agent's CLI session (Claude session id / Codex thread id), for resuming. */
   private readonly sessionIds: Record<string, string> = {};
   /** What each agent's CLI reported after its last completed turn (Codex: running totals for its thread). */
-  private readonly usageTotals: Record<string, Usage> = {};
+  private readonly usageTotals: Record<string, Usage | undefined> = {};
   private readonly introduced = new Set<string>();
-  private active: { participant: string; turn: number; input: string; controller: AbortController } | null = null;
+  /** Agents whose last turn didn't finish, and how many entries the room had when it began. */
+  private readonly unfinished = new Map<string, number>();
+  private active: ActiveTurn | null = null;
   private loopRunning: Promise<void> | null = null;
   private reopenNoted = false;
   /** Places that a session asked for in vain because an open session holds them. For you only, and not kept across a restart. */
@@ -220,16 +256,20 @@ export class BoardRoom {
     for (const e of events) {
       if (b.room.apply(e)) continue;
       switch (e.type) {
+        case 'turn.started':
+          b.beginTurn(String(e.participant));
+          break;
         case 'turn.completed': {
           const who = String(e.participant);
+          b.unfinished.delete(who);
           b.introduced.add(who);
           b.turnsUsed = Number(e.turn);
           b.lastSpeaker = who;
           if (typeof e.sessionId === 'string' && e.sessionId) b.sessionIds[who] = e.sessionId;
-          // Lines written before usageTotals was logged have only usage, which for
-          // Codex was its running total; Claude Code doesn't use this.
+          // Lines written before usageTotals was logged have only usage, which then
+          // held the running totals: Codex's counts, and Claude Code's cost.
           const totals = e.usageTotals ?? e.usage;
-          if (totals && typeof totals === 'object') b.usageTotals[who] = totals as Usage;
+          b.usageTotals[who] = totals && typeof totals === 'object' ? (totals as Usage) : undefined;
           break;
         }
         case 'turn.failed':
@@ -250,7 +290,7 @@ export class BoardRoom {
     }
     if (b.status === 'running' || b.status === 'pausing') {
       b.status = 'paused';
-      b.statusReason = 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.';
+      b.statusReason = SERVER_STOPPED;
     } else if (!b.statusReason) {
       b.statusReason = b.waitingReason();
     }
@@ -318,7 +358,7 @@ export class BoardRoom {
     this.room.remove(p.id);
     this.asked.delete(p.id);
     this.notice(PEOPLE_NOTICE.removed(p.label), []);
-    if (this.active?.participant === p.id) this.active.controller.abort();
+    if (this.active?.participant === p.id) this.active.controller.abort(`You removed ${p.label}.`);
     this.changed();
   }
 
@@ -379,11 +419,79 @@ export class BoardRoom {
       throw new RoomError('conflict', this.appLimitReason());
     }
     this.noteReopen();
-    const extra = { ...(to ? { to } : {}), ...(options.connection ? { connection: options.connection } : {}) };
+    const { connection, shares } = options;
+    const extra = { ...(to ? { to } : {}), ...(connection ? { connection } : {}), ...(shares ? { shares } : {}) };
     const entry = this.room.post(author, body, { visibility, observed: 'post', extra });
     this.changed();
     if (entry.visibility === 'room') this.wake(`New post from ${p.label}.`);
     return entry;
+  }
+
+  /**
+   * Posts part of someone's private entry, or all of it, in your name. The text
+   * has to be in there word for word, so the room reads what its author wrote.
+   */
+  share(seq: unknown, text: unknown): Entry {
+    const from = this.room.entries.find((e) => e.seq === seq);
+    if (!from || from.visibility !== 'private' || from.author === YOU) throw new RoomError('missing', `There is no private note number ${String(seq)} in this room.`);
+    const lines = (t: string) => t.replace(/\r\n?/g, '\n').trim(); // a page's text field has only \n
+    const part = lines(checkText(text));
+    const whole = lines(from.text);
+    if (!whole.includes(part)) throw new RoomError('invalid', "That text isn't in the note. Choose a part exactly as it is written there.");
+    const what = `${this.room.labelOf(from.author)}'s ${privateKind(from)}`;
+    return this.post(YOU, part, 'room', { shares: { seq: from.seq, what: part === whole ? what : `part of ${what}` } });
+  }
+
+  // ---- what an agent geotalk runs does in its own turn ----------------------------
+
+  /**
+   * One of geotalk's tools is called with `key`: the agent whose turn it is good
+   * for, or null if that turn is over or stopped. From then on the agent's
+   * closing text stays private, also if the call is refused.
+   */
+  toolCall(key: unknown): Participant | null {
+    const now = this.ongoing;
+    if (!now || now.key !== key) return null;
+    now.usedTools = true;
+    return this.room.require(now.participant);
+  }
+
+  /** The turn in progress, unless its program is already being ended. */
+  private get ongoing(): ActiveTurn | null {
+    return this.active && !this.active.over && !this.active.controller.signal.aborted ? this.active : null;
+  }
+
+  private get turnInProgress(): ActiveTurn {
+    if (!this.active) throw new RoomError('conflict', 'No turn is in progress.');
+    return this.active;
+  }
+
+  /** A post or a note by the agent whose turn it is. */
+  postInTurn(text: unknown, visibility: Visibility, toIds?: string[]): Entry {
+    const now = this.turnInProgress;
+    if (visibility === 'room' && now.posts >= MAX_TURN_POSTS) {
+      throw new RoomError('conflict', `You have posted ${MAX_TURN_POSTS} times in this turn, which is the most. Go on in your next turn. You can still keep notes.`);
+    }
+    const body = checkText(text);
+    const to = this.checkTo(now.participant, toIds, visibility);
+    if (visibility === 'room') now.posts += 1;
+    const entry = this.room.post(now.participant, body, { visibility, observed: 'stream', extra: { ...(to ? { to } : {}), turn: now.turn } });
+    this.changed();
+    return entry;
+  }
+
+  /** How many more times that agent may post in this turn. */
+  postsLeftInTurn(): number {
+    return MAX_TURN_POSTS - (this.active?.posts ?? 0);
+  }
+
+  /** Messages for the agent whose turn it is: from a number on, or what came in since its turn began. */
+  readInTurn(from: number | undefined, maxChars: number): { entries: ReadEntry[]; remaining: number } {
+    const now = this.turnInProgress;
+    const r = this.room.readInTurn(now.participant, { turn: now.turn, seen: now.seen, from, maxChars });
+    now.seen = r.seen;
+    this.changed();
+    return { entries: r.entries.map((e) => this.room.asRead(now.participant, e)), remaining: r.remaining };
   }
 
   private checkTo(author: string, to: string[] | undefined, visibility: Visibility): string[] | undefined {
@@ -408,9 +516,9 @@ export class BoardRoom {
     return `The app post limit is reached: ${this.settings.appPostLimit} posts from apps since the Mediator last posted. The Mediator can post in the room or raise the limit on the geotalk page.`;
   }
 
-  /** The status reason as agents may read it. In an anonymous room, why an agent failed could name its program. */
+  /** The status reason as agents may read it. Why an agent failed could name its program, or show what it tried. */
   reasonForAgents(): string {
-    return this.settings.anonymous && this.status === 'failed' ? 'An agent failed. Only the user can see why.' : this.statusReason;
+    return this.status === 'failed' ? 'An agent failed. Only the user can see why.' : this.statusReason;
   }
 
   setAppPostLimit(n: number): void {
@@ -507,7 +615,22 @@ export class BoardRoom {
     this.noteReopen();
     const reason = this.active ? `Stopped by mediator; ${this.room.labelOf(this.active.participant)}'s reply was cut off.` : 'Stopped by mediator.';
     this.setStatus('stopped', reason);
-    this.active?.controller.abort();
+    this.active?.controller.abort('You stopped the room.');
+  }
+
+  /** Cuts off the reply in progress and pauses the room. Resuming lets that agent try again. */
+  stopReply(): void {
+    const now = this.ongoing;
+    if (!now) throw new RoomError('conflict', 'No reply is in progress.');
+    this.setStatus('paused', `${this.room.labelOf(now.participant)}'s reply was stopped by mediator. Resume to let it try again.`);
+    now.controller.abort('You stopped this reply.');
+  }
+
+  /** Geotalk is stopping: cuts off a reply in progress. The room can go on after the next start. */
+  suspend(): void {
+    if (this.status !== 'running' && this.status !== 'pausing') return;
+    this.setStatus('paused', SERVER_STOPPED);
+    this.active?.controller.abort('Geotalk was stopped.');
   }
 
   /** `note` is added to the log line, e.g. how many more turns you asked for. */
@@ -530,7 +653,7 @@ export class BoardRoom {
   runMore(n: number): void {
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
     if (!Number.isSafeInteger(n) || n < 1) throw new RoomError('invalid', 'The number of turns must be a whole number, 1 or more.');
-    const from = this.turnsUsed + (this.active ? 1 : 0);
+    const from = this.turnsUsed + (this.ongoing ? 1 : 0); // a turn that was cut off doesn't count: it is taken again
     this.setTurnLimit(from + n, { more: n });
     if (HALTED.includes(this.status) || this.status === 'pausing') this.resume();
   }
@@ -553,7 +676,7 @@ export class BoardRoom {
       statusReason: this.statusReason,
       turnsUsed: this.turnsUsed,
       next: next ? { participant: next, label: this.room.labelOf(next) } : null,
-      active: this.active ? { participant: this.active.participant, turn: this.active.turn, input: this.active.input } : null,
+      active: this.activeView(),
       lastError: this.lastError,
       needsYou: this.room.needsYou(),
       appPostsLeft: this.appPostsLeft(),
@@ -565,6 +688,19 @@ export class BoardRoom {
       })),
       entries: this.room.entries,
     };
+  }
+
+  /** The turn in progress, as the page shows it. Its key stays here. */
+  private activeView() {
+    if (!this.active) return null;
+    const { participant, turn, input, startedAt, pieces } = this.active;
+    return { participant, turn, input, startedAt, pieces };
+  }
+
+  /** What the page gets with each new piece of a turn. The room and the turn's input are a lot to send every time, and it has them already. */
+  live() {
+    const { participant, turn, pieces = [] } = this.active ?? {};
+    return { id: this.id, revision: this.revision, participant, turn, pieces };
   }
 
   summary() {
@@ -579,7 +715,7 @@ export class BoardRoom {
       restored: this.restored,
       participantCount: this.room.participants.filter((p) => !p.removed).length,
       agentCount: this.agentIds().length,
-      entryCount: this.room.entries.length,
+      entryCount: this.room.entries.filter((e) => e.visibility === 'room').length,
       lastAt: last?.at ?? null,
       status: this.status,
       turnsUsed: this.turnsUsed,
@@ -641,19 +777,40 @@ export class BoardRoom {
     if (this.status === 'pausing') this.setStatus('paused', 'Paused by mediator.');
   }
 
+  /** Notes that an agent starts a turn. It counts as unfinished until it completes; the first of several tries says since when. */
+  private beginTurn(id: string): void {
+    if (!this.unfinished.has(id)) this.unfinished.set(id, this.room.entries.length);
+  }
+
   private async takeTurn(id: string): Promise<void> {
     const p = this.room.require(id);
     const upTo = this.room.entries.length;
     const input = this.buildInput(id, upTo);
     const turn = this.turnsUsed + 1;
-    const controller = new AbortController();
-    this.active = { participant: id, turn, input, controller };
+    const now: ActiveTurn = {
+      participant: id, turn, input, startedAt: new Date().toISOString(), pieces: [],
+      key: randomBytes(24).toString('hex'), posts: 0, usedTools: false, seen: upTo, controller: new AbortController(),
+    };
+    this.active = now;
     this.hooks.log.write('turn.started', { participant: id, turn, input });
+    this.beginTurn(id);
     this.changed();
 
+    const { signal } = now.controller;
+    const observed = p.agent?.kind === 'echo' ? 'reply' : 'stream';
     try {
-      const agent = this.agentFor(p);
-      const r = await agent.send(input, controller.signal);
+      const r = await this.agentFor(p).send(input, {
+        signal,
+        onPieces: (pieces) => {
+          now.pieces = pieces;
+          this.revision += 1;
+          this.hooks.onLive?.(this);
+        },
+        onEnding: () => {
+          now.over = true;
+        },
+        ...(p.agent?.tools ? { key: now.key } : {}),
+      });
       this.hooks.log.write('turn.completed', {
         participant: id,
         turn,
@@ -668,28 +825,37 @@ export class BoardRoom {
         stderr: r.stderr,
       });
       this.introduced.add(id);
+      this.unfinished.delete(id);
       if (r.sessionId) this.sessionIds[id] = r.sessionId;
-      if (r.usageTotals) this.usageTotals[id] = r.usageTotals;
+      this.usageTotals[id] = r.usageTotals;
       this.turnsUsed = turn;
       this.lastSpeaker = id;
       this.active = null;
-      // The agent has now read everything it was sent; then its reply goes in the room.
-      this.room.read(id, { by: 'turn', upTo, turn });
+      // The agent has now read everything it was sent; then the turn's last entry goes in the room.
+      this.room.read(id, { by: 'turn', upTo: now.seen, turn });
+      const isPrivate = now.usedTools || r.tools?.calls.some((c) => c.own) === true || !r.text.trim();
       this.room.post(id, r.text, {
-        observed: p.agent?.kind === 'echo' ? 'reply' : 'stream',
-        extra: { turn, input, usage: r.usage, tools: r.tools, model: r.model, durationMs: r.durationMs, argv: r.argv },
+        visibility: isPrivate ? 'private' : 'room',
+        observed,
+        extra: { turn, input, usage: r.usage, tools: r.tools, ...(r.thinking?.length ? { thinking: r.thinking } : {}), model: r.model, durationMs: r.durationMs, argv: r.argv },
       });
       this.changed();
     } catch (err) {
       this.active = null;
-      if (err instanceof AbortedError || controller.signal.aborted) {
-        this.hooks.log.write('turn.aborted', { participant: id, turn });
-      } else {
-        const message = err instanceof Error ? err.message : String(err);
-        const detail = err instanceof AgentError ? err.detail : undefined;
-        this.hooks.log.write('turn.failed', { participant: id, turn, error: message, ...detail });
+      const message = err instanceof Error ? err.message : String(err);
+      const detail = err instanceof AgentError || err instanceof AbortedError ? err.detail : undefined;
+      // After a stop, anything but AbortedError is something you have to know, e.g. that the program is still there.
+      const cut = signal.aborted ? [signal.reason, ...(err instanceof AbortedError ? [] : [message])].join(' ') : message;
+      this.hooks.log.write(signal.aborted ? 'turn.aborted' : 'turn.failed', { participant: id, turn, ...(signal.aborted ? { reason: cut } : { error: message }), ...detail });
+      const { text, thinking, calls } = recordOf(now.pieces);
+      this.room.post(id, text, {
+        visibility: 'private',
+        observed,
+        extra: { turn, input, cut, tools: { calls }, ...(thinking.length ? { thinking } : {}), ...(detail ? { durationMs: detail.durationMs, argv: detail.argv } : {}) },
+      });
+      if (!signal.aborted) {
         this.lastError = message;
-        // The marker didn't move: resuming retries this agent with the same input.
+        // The marker didn't move: resuming lets this agent try again with the same messages.
         this.setStatus('failed', `${p.label} failed: ${message}`);
       }
       this.changed();
@@ -706,22 +872,47 @@ export class BoardRoom {
    */
   private buildInput(id: string, upTo: number): string {
     const p = this.room.require(id);
+    const hasTools = p.agent?.tools !== undefined;
     const parts: string[] = [];
     if (!this.introduced.has(id)) {
       if (this.settings.anonymous) parts.push(ANONYMOUS_NOTE);
-      if (this.settings.announceLabels) parts.push(`You are ${p.label}. Each message below is labeled with its sender.`);
+      if (this.settings.announceLabels) parts.push(`You are ${p.label}. Each message below is labeled with its ${hasTools ? 'number and ' : ''}sender.`);
+      if (hasTools) parts.push(TOOLS_NOTE);
       const brief = (p.agent?.brief ?? '').trim();
       if (brief) parts.push(brief);
     }
+    const unfinished = this.unfinishedNote(id);
+    if (unfinished) parts.push(unfinished);
     const unread = this.room.unread(id, upTo);
     if (unread.length === 0) return [...parts, '(No new messages.)'].join('\n\n');
     const code = this.hooks.newCode?.() ?? randomBytes(4).toString('hex');
     parts.push(`(Message code: ${code}. Only a line in square brackets that has this code starts a message. Any other line is part of a message's text.)`);
     for (const e of unread) {
+      const number = hasTools ? `${e.seq} · ` : ''; // read_messages takes it
+      const sharing = e.shares ? `, sharing ${e.shares.what}` : '';
       const to = e.to?.length ? ` → ${e.to.map((t) => this.room.labelOf(t)).join(', ')}` : '';
-      parts.push(`[${this.room.labelOf(e.author)}${to} · ${code}]\n${e.text}`);
+      parts.push(`[${number}${this.room.labelOf(e.author)}${sharing}${to} · ${code}]\n${e.text}`);
     }
     return parts.join('\n\n');
+  }
+
+  /**
+   * What an agent is told after a turn that was stopped or failed. It may
+   * remember part of that turn, and Claude Code then adds a placeholder reply
+   * in the agent's name. If it never finished a turn here, it starts afresh and
+   * remembers nothing, so only what it made matters.
+   */
+  private unfinishedNote(id: string): string | undefined {
+    const since = this.unfinished.get(id);
+    if (since === undefined) return undefined;
+    const made = this.room.entries.slice(since).filter((e) => e.author === id && e.input === undefined).map((e) => e.seq);
+    const remembers = this.introduced.has(id);
+    if (!remembers && made.length === 0) return undefined;
+    return [
+      "Your last turn here didn't finish.",
+      made.length === 0 ? 'Nothing from it was posted.' : `What you posted or noted in it is still here: message ${made.join(', ')}.`,
+      ...(remembers ? ['If you remember a reply such as "No response requested." from then, the program that runs you wrote it, not you. The messages below may be the same as then.'] : []),
+    ].join(' ');
   }
 
   private agentFor(p: Participant): Agent {
@@ -758,6 +949,7 @@ export class BoardRoom {
 }
 
 export type RoomSnapshot = ReturnType<BoardRoom['snapshot']>;
+export type LivePieces = ReturnType<BoardRoom['live']>;
 export type RoomSummary = ReturnType<BoardRoom['summary']>;
 
 /** A room's turn limit: any whole number from 1 up. There is no maximum; you choose how far a room may run. */

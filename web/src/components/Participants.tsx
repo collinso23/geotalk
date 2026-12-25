@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
 import { colorOf, fmtTime, fmtWhen, labelOf, sessionDoing, sessionOf, useNow, VIA_TEXT } from '../format.ts';
+import { AgentNotes, AgentPicker } from './AgentPicker.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 import type { AppState, Boot, KnownSession, Participant, ParticipantView, RoomSnapshot } from '../types.ts';
 
@@ -38,7 +39,9 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
                 ? 'sees everything here'
                 : p.removed
                   ? `removed ${fmtTime(p.removed.at)}: can’t read or post here`
-                  : `read up to #${p.readUpTo} of ${room.entries.length}${p.lastReadAt ? `, last read ${fmtTime(p.lastReadAt)}` : ''}`}
+                  : room.active?.participant === p.id
+                    ? 'writing a reply'
+                    : `read up to #${p.readUpTo} of ${room.entries.length}${p.lastReadAt ? `, last read ${fmtTime(p.lastReadAt)}` : ''}`}
             </span>
             {p.via === 'app' && <span className="hint which">{whichSession(room, p, sessionOf(apps, p))}</span>}
             {p.askedFor && !p.removed && sessionOf(apps, p)?.connected && (
@@ -213,25 +216,18 @@ function JoinForm({ room, boot, apps, announce, onUpdate }: Props) {
         ))}
       {mode !== 'session' && (
         <>
+          {mode === 'agent' && <AgentNotes agents={boot.agents} />}
           <div className="row">
             {mode === 'agent' ? (
               <>
-                <label>
-                  Agent
-                  <select
-                    value={kind}
-                    onChange={(e) => {
-                      setKind(e.target.value as typeof kind);
-                      setModel('');
-                    }}
-                  >
-                    {boot.agents.map((a) => (
-                      <option key={a.kind} value={a.kind} disabled={!a.available}>
-                        {a.available ? a.label : `${a.label} (not found)`}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <AgentPicker
+                  agents={boot.agents}
+                  value={kind}
+                  onChange={(k) => {
+                    setKind(k);
+                    setModel('');
+                  }}
+                />
                 <ModelPicker key={kind} agent={boot.agents.find((a) => a.kind === kind)} value={model} onChange={setModel} />
               </>
             ) : (

@@ -2,9 +2,11 @@
 // fake lookup never touches the disk, PowerShell or a real CLI.
 
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { argOverrides, compareVersions, findCodex, parseCodexModels, PROJECT_ROOT, type CodexLookup } from '../src/config.ts';
+import { argOverrides, compareVersions, describeAgents, findCodex, parseCodexModels, PROJECT_ROOT, type CodexLookup, type Config } from '../src/config.ts';
 
 const STORE = 'C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.5555.0_x64__fake\\app\\resources\\codex.exe';
 const OLD_A = 'C:\\Users\\you\\AppData\\Local\\OpenAI\\Codex\\bin\\aaaa\\codex.exe';
@@ -122,6 +124,24 @@ test('--test has its own port and runs folder, which --port and --runs still ove
   assert.deepEqual(argOverrides([]), {});
   assert.deepEqual(argOverrides(['--test']), { port: 4318, runsDir: join(PROJECT_ROOT, 'runs', 'test-board') });
   assert.deepEqual(argOverrides(['--port', '5000', '--runs', 'elsewhere', '--test']), { port: 5000, runsDir: 'elsewhere' });
+});
+
+test("an agent that isn't there says why, and Codex names a file of yours that it would read", (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'geotalk-codex-home-'));
+  const before = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (before === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = before;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const chosen = { path: join(home, 'codex.exe'), source: 'path', version: 'codex-cli 1.0.0' }; // made up: no list of models
+  const [claude, codex] = describeAgents({ claudePath: null, codexPath: chosen.path, codexSearch: { chosen, candidates: [chosen] } } as unknown as Config);
+  assert.equal(claude.available, false);
+  assert.match(claude.problem ?? '', /^Claude Code was not found/);
+  assert.deepEqual([codex.available, codex.problem, codex.warning], [true, undefined, undefined]);
+  writeFileSync(join(home, 'AGENTS.md'), 'x'); // looked up each time, so also after geotalk has started
+  assert.match(codex.warning ?? '', /AGENTS\.md\. Geotalk can't leave them out/);
 });
 
 test("Codex's model list keeps the models its picker shows, in its order, by exact name", () => {

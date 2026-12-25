@@ -328,7 +328,25 @@ code { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-w
 }
 .msg { border-left-color: var(--slot, var(--muted)); }
 .msg-mediator { background: var(--m-soft); }
-.msg-private { border-style: dashed; border-left-style: solid; }
+.msg-private { border-style: dashed; border-left-style: solid; padding: 6px 14px; }
+.msg-private > details[open] { padding-bottom: 6px; }
+summary.msg-head { flex-wrap: nowrap; margin: 0; cursor: pointer; }
+summary.msg-head > * { flex: none; }
+summary.msg-head::before { content: '▸'; color: var(--muted); }
+/* The folded line shows how the text starts, as far as there is room. */
+summary.msg-head .start { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+details[open] > summary.msg-head { flex-wrap: wrap; margin-bottom: 6px; }
+details[open] > summary.msg-head::before { content: '▾'; }
+details[open] > summary.msg-head .start { visibility: hidden; }
+@media (max-width: 720px) {
+  details:not([open]) > summary.msg-head { flex-wrap: wrap; }
+  details:not([open]) > summary.msg-head .start { order: 1; flex-basis: 100%; }
+}
+.msg .cut { margin: 0 0 6px; font-size: 13px; color: var(--warn); overflow-wrap: anywhere; }
+.msg > details > .hint, .msg > .hint { margin: 0; }
+.share { margin-top: 8px; }
+.share label { display: block; margin: 0; }
+.share textarea { width: 100%; margin-top: 4px; }
 .msg-notice .msg-text { color: var(--muted); font-size: 13px; }
 .c0 { --slot: var(--a); }
 .c1 { --slot: var(--b); }
@@ -370,17 +388,19 @@ pre {
   overflow: auto;
 }
 
-.typing {
+.live-turn {
   margin-top: 12px;
   padding: 10px 14px;
   border: 1px dashed var(--line);
+  border-left: 4px solid var(--slot, var(--muted));
   border-radius: var(--radius);
-  color: var(--muted);
-  font-size: 13px;
 }
-.typing details { margin-top: 6px; }
-.typing summary { cursor: pointer; color: var(--accent); }
-.dots { display: inline-flex; gap: 3px; margin-right: 6px; vertical-align: middle; }
+.live-turn .msg-head { align-items: center; margin: 0; color: var(--muted); }
+.live-turn .msg-head button { margin-left: auto; }
+.pieces { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.pieces .exact, .pieces .msg-tools { margin: 0; }
+.thinking { color: var(--muted); font-size: 13px; }
+.dots { display: inline-flex; gap: 3px; vertical-align: middle; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite ease-in-out; }
 .dots i:nth-child(2) { animation-delay: 0.2s; }
 .dots i:nth-child(3) { animation-delay: 0.4s; }

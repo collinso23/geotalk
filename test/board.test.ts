@@ -102,6 +102,27 @@ test('stop cuts off the reply in progress and ends the room', async () => {
   assert.throws(() => b.post(YOU, 'hello?'), /stopped/);
 });
 
+test('stopping a reply pauses the room, and that agent tries again when you resume', async () => {
+  const { b, agents, events } = setup();
+  assert.throws(() => b.stopReply(), /No reply is in progress/);
+  agents.A.hold = true;
+  b.post(YOU, 'Opening');
+  await until(() => agents.A.waiting);
+  b.stopReply();
+  assert.equal(b.status, 'paused');
+  assert.throws(() => b.stopReply(), /No reply is in progress/);
+  await b.settled();
+  assert.deepEqual([b.status, b.turnsUsed, b.pickNext()], ['paused', 0, 'A']);
+  assert.match(b.statusReason, /^Agent A's reply was stopped by mediator\./);
+  assert.equal(events.find((e) => e.type === 'turn.aborted')?.data.reason, 'You stopped this reply.');
+  b.post(YOU, 'Shorter, please.');
+  agents.A.hold = false;
+  b.resume();
+  await b.settled();
+  assert.equal(b.status, 'finished');
+  assert.match(agents.A.inputs[1], /Opening[^]*Shorter, please\./);
+});
+
 test('a failed turn can be retried with the same input', async () => {
   const { b, agents, events } = setup();
   agents.B.failOn = 1;
@@ -110,6 +131,7 @@ test('a failed turn can be retried with the same input', async () => {
   assert.equal(b.status, 'failed');
   assert.match(b.lastError, /B broke/);
   assert.match(b.statusReason, /^Agent B failed: B broke/);
+  assert.equal(b.reasonForAgents(), 'An agent failed. Only the user can see why.', 'the reason can show what it tried');
   assert.equal(b.pickNext(), 'B');
   assert.equal(events.find((e) => e.type === 'turn.failed')?.data.stderr, 'boom');
   assert.equal(b.room.readUpTo.B, 0, "a failed turn doesn't move the marker");
@@ -301,6 +323,48 @@ test('"run N more turns" during a reply counts from after that reply', async () 
   assert.equal(b.status, 'finished');
 });
 
+test('"run N more turns" while a reply is being cut off counts that turn once', async () => {
+  const { b, agents } = setup();
+  agents.A.hold = true;
+  b.post(YOU, 'Opening');
+  await until(() => agents.A.waiting);
+  b.stopReply(); // its program is still ending when you press Run
+  agents.A.hold = false;
+  b.runMore(1);
+  await b.settled();
+  assert.deepEqual([b.settings.turnLimit, b.turnsUsed, b.status], [1, 1, 'finished']);
+
+  agents.B.hold = true;
+  agents.B.during = (turn) => turn.onEnding?.(); // geotalk ends it, e.g. because it takes too long
+  b.runMore(3);
+  await until(() => agents.B.waiting);
+  assert.throws(() => b.stopReply(), /No reply is in progress/);
+  b.runMore(1);
+  assert.equal(b.settings.turnLimit, 2);
+  b.stop();
+  await b.settled();
+});
+
+test('a room that is running when geotalk stops can go on afterwards', async () => {
+  const { b, agents, events, hooks } = setup();
+  agents.A.hold = true;
+  b.post(YOU, 'Opening');
+  await until(() => agents.A.waiting);
+  b.suspend();
+  b.suspend();
+  await b.settled();
+  assert.equal(events.filter((e) => e.type === 'turn.aborted').length, 1);
+  const again = BoardRoom.restore('t1', JSON.parse(JSON.stringify(events.map((e) => ({ type: e.type, at: '2026-12-25T00:00:00.000Z', ...e.data })))), hooks);
+  assert.deepEqual([again.status, again.turnsUsed, again.pickNext()], ['paused', 0, 'A']);
+  assert.match(again.statusReason, /^The server stopped during this room/);
+  agents.A.hold = false;
+  again.resume();
+  await again.settled();
+  assert.equal(again.status, 'finished');
+  again.suspend();
+  assert.equal(again.status, 'finished', 'a room that is not running stays as it is');
+});
+
 test('"run N more turns" carries on a room that was pausing, and is refused once stopped', async () => {
   const { b, agents } = setup({ turnLimit: 10 });
   agents.A.hold = true;
@@ -354,7 +418,8 @@ test('removing an agent cuts off its reply and passes the turn on; let back in, 
   await until(() => agents.C?.waiting === true);
   assert.ok(events.includes('turn.aborted'));
   assert.deepEqual([b.status, b.turnsUsed, b.agentIds()], ['running', 1, ['A', 'C']]);
-  assert.deepEqual(b.room.entries.map((e) => [e.author, e.notice === true]), [[YOU, false], ['A', false], [YOU, true]]);
+  assert.deepEqual(b.room.entries.filter((e) => e.visibility === 'room').map((e) => [e.author, e.notice === true]), [[YOU, false], ['A', false], [YOU, true]]);
+  assert.deepEqual(b.room.entries.filter((e) => e.visibility === 'private').map((e) => [e.author, e.cut]), [['B', 'You removed Agent B.']], 'you can see what it was doing');
   agents.C.finish();
   await until(() => agents.A.waiting);
   agents.A.finish();

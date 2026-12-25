@@ -11,15 +11,7 @@ import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { PROJECT_ROOT } from '../src/config.ts';
 import { startBoard } from './board-server.ts';
-
-/** Waits on another process, so by the clock (until() in helpers.ts only waits for work in this one). */
-async function eventually(cond: () => boolean | Promise<boolean>, ms: number): Promise<void> {
-  const end = Date.now() + ms;
-  while (!(await cond())) {
-    assert.ok(Date.now() < end, 'condition never became true');
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
+import { eventually } from './helpers.ts';
 
 const CLAUDE_INFO = { name: 'claude-code', title: 'Claude Code', version: '2.1.340', description: "Anthropic's agentic coding tool", websiteUrl: 'https://claude.com/claude-code' };
 const CLAUDE_CAN = { roots: { listChanged: true }, elicitation: { form: {}, url: {} } };

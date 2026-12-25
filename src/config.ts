@@ -28,6 +28,10 @@ export interface AgentInfo {
   path: string | null;
   version: string | null;
   available: boolean;
+  /** Why it isn't available, in plain words. */
+  problem?: string;
+  /** Something to know about it although it works, in plain words. */
+  warning?: string;
   /** Where the path came from, in plain words (Codex only for now). */
   from?: string;
   /** Models to offer in the page's menu, best first. Empty: none known (you can still type a name). */
@@ -41,6 +45,8 @@ export interface ModelOption {
   id: string;
   label: string;
   description?: string;
+  /** Why geotalk doesn't run it, although the agent itself is available. */
+  problem?: string;
 }
 
 /**
@@ -292,6 +298,16 @@ function versionOf(exe: string | null): string | null {
   }
 }
 
+/** Codex reads your own instructions from here, and no option leaves them out. Looked up each time: you may add the file later. */
+function codexInstructions(): string | undefined {
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex');
+  const file = ['AGENTS.override.md', 'AGENTS.md'].map((name) => join(home, name)).find((f) => existsSync(f));
+  return file && `Codex agents also read your own instructions in ${file}. Geotalk can't leave them out.`;
+}
+
+const whyNot = (label: string, path: string | null, version: string | null) =>
+  !path ? { problem: `${label} was not found on this machine.` } : !version ? { problem: `${label} was found, but it didn't run (${path}).` } : {};
+
 export function describeAgents(config: Config): AgentInfo[] {
   const claudeVersion = versionOf(config.claudePath);
   const codex = config.codexSearch.chosen; // its version was read while searching
@@ -303,7 +319,8 @@ export function describeAgents(config: Config): AgentInfo[] {
       path: config.claudePath,
       version: claudeVersion,
       available: Boolean(config.claudePath && claudeVersion),
-      models: CLAUDE_MODELS,
+      ...whyNot('Claude Code', config.claudePath, claudeVersion),
+      models: CLAUDE_MODELS.map((m) => ({ ...m })),
       modelsFrom: 'the aliases claude --help names',
     },
     {
@@ -312,6 +329,10 @@ export function describeAgents(config: Config): AgentInfo[] {
       path: config.codexPath,
       version: codex?.version ?? null,
       available: codexAvailable,
+      ...whyNot('Codex', config.codexPath, codex?.version ?? null),
+      get warning() {
+        return codexInstructions();
+      },
       ...(codex ? { from: CODEX_FROM[codex.source] } : {}),
       models: codexAvailable ? codexModels(config.codexPath) : [],
       modelsFrom: 'codex debug models, at startup',

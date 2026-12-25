@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BoardRoom, CHANGES_NOTICE, PEOPLE_NOTICE, type AgentSpec, type Hooks } from '../src/board.ts';
 import { RoomError, YOU, type LoggedEvent } from '../src/room.ts';
-import { checkArgs, doing as doingNow, INSTRUCTIONS, joined, QUIET_MS, READ_CHARS, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
+import { checkArgs, doing as doingNow, INSTRUCTIONS, joined, QUIET_MS, READ_CHARS, ROOM_TOOLS, runRoomTool, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
 import { CODE, FakeAgent, msgs, until } from './helpers.ts';
 
 /** A small board: rooms, change notices and switches, like the server's. */
@@ -58,7 +58,7 @@ function board() {
     else off.add(app);
     changed();
   };
-  return { rooms, room, call, agents, logs, hooks, listeners, switchApp, online, settled, doing };
+  return { rooms, room, call, ctx, agents, logs, hooks, listeners, switchApp, online, settled, doing };
 }
 
 const texts = (r: any) => r.messages.map((m: any) => m.text);
@@ -449,12 +449,30 @@ test('everyone takes names from one row of letters, whoever joins first', async 
 });
 
 test('in an anonymous room, nothing geotalk writes names an app or a model', async () => {
-  const { room, call, rooms, hooks, agents, online, doing } = board();
-  const secret = { path: 'C:\\claude.exe', version: 'Claude Code 2', model: 'opus', talkOnlyArgs: ['--codex'] };
-  const b = BoardRoom.create('r1', { settings: { turnLimit: 6, announceLabels: false, anonymous: true }, agents: [{ kind: 'echo', model: 'opus' }, { kind: 'echo' }] }, { ...hooks('r1'), describeAgent: () => secret });
+  const { call, ctx, rooms, hooks, agents, online, doing } = board();
+  const secret = { path: 'C:\\claude.exe', version: 'Claude Code 2', model: 'opus', talkOnlyArgs: ['--codex'], tools: ROOM_TOOLS.map((t) => t.name) };
+  const seen: unknown[] = [];
+  /** What agents geotalk runs get from its tools, in each of their turns. */
+  const during = ({ key }: { key?: string }) => {
+    const me = b.toolCall(key);
+    assert.ok(me);
+    const calls: [string, object][] = [['read_messages', { from: 1 }], ['post_message', { text: 'A note', private: true }], ['post_message', { text: 'To all' }], ['post_message', { text: 'x', to: ['Agent Q'] }]];
+    for (const [name, args] of calls) {
+      try {
+        seen.push(runRoomTool(b, me, name, args, ctx));
+      } catch (err) {
+        seen.push({ refused: (err as Error).message });
+      }
+    }
+  };
+  const h = hooks('r1');
+  const b: BoardRoom = BoardRoom.create('r1', { settings: { turnLimit: 6, announceLabels: false, anonymous: true }, agents: [{ kind: 'echo', model: 'opus' }, { kind: 'echo' }] }, {
+    ...h,
+    describeAgent: () => secret,
+    makeAgent: (p) => Object.assign(h.makeAgent(p), { during }),
+  });
   rooms.push(b);
   b.join({ who: 'codex', via: 'app' }); // by hand
-  const seen: unknown[] = [];
   const go = async (app: AppKind, name: string, args: unknown = {}, more: Partial<ToolCall> = {}) => {
     const r = await call(app, name, args, { holdMs: 1_000, ...more }).catch((err: Error) => ({ refused: err.message }) as any);
     seen.push(r);

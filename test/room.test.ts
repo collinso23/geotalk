@@ -133,6 +133,29 @@ test('a room is rebuilt from its own lines', () => {
   assert.equal(copy.apply({ type: 'turn.started' }), false, 'non-room lines are left to the caller');
 });
 
+test("reading from a number on doesn't bring a message twice, and doesn't lose one either", () => {
+  const { room } = makeRoom();
+  room.join({ id: 'claude', who: 'claude', via: 'app', label: 'Claude' });
+  room.join({ id: 'codex', who: 'codex', via: 'app', label: 'Codex' });
+  const texts = (entries: { text: string }[]) => entries.map((e) => e.text);
+  post(room, 'claude', 'My own note', 'private');
+  post(room, 'claude', 'Two');
+  assert.deepEqual(texts(room.reread('codex', 2).entries), ['Two'], "number 1 isn't for it, so nothing was skipped");
+  assert.deepEqual(room.unread('codex'), []);
+  post(room, 'claude', 'Three');
+  post(room, 'claude', 'Four');
+  assert.deepEqual(texts(room.reread('codex', 4).entries), ['Four']);
+  assert.deepEqual(texts(room.unread('codex')), ['Three', 'Four']);
+});
+
+test("a room isn't named after something private", () => {
+  const { room } = makeRoom();
+  post(room, YOU, 'Only for me', 'private');
+  assert.equal(room.title, '');
+  post(room, YOU, 'For everyone');
+  assert.equal(room.title, 'For everyone');
+});
+
 test('a participant that connects itself reads the conversation, unless it joined with the full view', () => {
   const { room, events } = makeRoom();
   room.join({ id: 'A', who: 'echo', via: 'fake', agent: { kind: 'echo', model: '', brief: 'Argue against.' } });

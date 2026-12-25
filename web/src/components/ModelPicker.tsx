@@ -26,6 +26,7 @@ export function ModelPicker({ agent, value, onChange }: { agent: AgentInfo | und
   }
 
   const description = other ? '' : (models.find((m) => m.id === value)?.description ?? '');
+  const refused = models.filter((m) => m.problem);
   return (
     <div className="model-pick">
       <label>
@@ -41,8 +42,8 @@ export function ModelPicker({ agent, value, onChange }: { agent: AgentInfo | und
         >
           <option value="">Default</option>
           {models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
+            <option key={m.id} value={m.id} disabled={m.problem !== undefined}>
+              {m.problem ? `${m.label} (not available)` : m.label}
             </option>
           ))}
           <option value={OTHER}>Other…</option>
@@ -53,6 +54,11 @@ export function ModelPicker({ agent, value, onChange }: { agent: AgentInfo | und
           </span>
         )}
       </label>
+      {refused.map((m) => (
+        <p key={m.id} className="hint">
+          {m.problem}
+        </p>
+      ))}
       {other && (
         <label>
           <span>

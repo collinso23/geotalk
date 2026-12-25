@@ -1,5 +1,7 @@
 # Build order draft v1
 
+**Replaced by [v2](2026-12-25_build-order-draft-v2.md)** on 2026-12-25: Stage 3 no longer uses ACP. Kept unchanged below, with its boxes as they stood.
+
 **Written:** 2026-12-17, after your feedback on [v0](2026-12-17_build-order-draft-v0.md).
 **Status:** the build order we follow. [VISION.md](../VISION.md) is updated to match in Stage 0.
 **Agents in scope:** Claude Code and Codex, the two subscriptions you have. ACP makes it possible to add other agents later, but none are planned.

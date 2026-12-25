@@ -16,7 +16,7 @@ import type { Installer, Setup, Target } from './install.ts';
 import { JsonlLog, readLog } from './log.ts';
 import { RoomNumbers } from './numbers.ts';
 import { LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
-import { APPS, isApp, isRoom, joined, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
+import { APPS, isApp, isRoom, joined, runRoomTool, runTool, SHUTDOWN, TURN_OVER, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
   /** This is the test board, not the one to use every day. Only the name on the page differs. */
@@ -61,7 +61,8 @@ export class HttpError extends Error {
   }
 }
 
-const NOT_VISIBLE = 'Each CLI adds its own system prompt, tool definitions and user-level settings/memory; those are not captured here.';
+const NOT_VISIBLE =
+  'Each program adds its own system prompt and a few tool definitions, which are not captured here. Your settings, instructions, skills and memories are left out, except a ~/.codex/AGENTS.md if you have one.';
 const MAX_AGENTS = 12;
 const ROOM_STATUS: Record<RoomError['code'], number> = { invalid: 400, missing: 404, conflict: 409 };
 const TYPES: Record<string, string> = {
@@ -191,26 +192,29 @@ export function createBoard(deps: BoardDeps) {
     }));
   }
 
-  function send(payload: unknown): void {
-    const line = `data: ${JSON.stringify(payload)}\n\n`;
+  /** Sends an update to every open page. It is made only if there is one. */
+  function send(update: () => unknown): void {
+    if (clients.size === 0) return;
+    const line = `data: ${JSON.stringify(update())}\n\n`;
     for (const res of clients) res.write(line);
   }
 
   function broadcastConnections(): void {
-    if (clients.size > 0) send({ type: 'connections', apps: appStates() });
+    send(() => ({ type: 'connections', apps: appStates() }));
   }
 
   function hooksFor(id: string, log: JsonlLog): Hooks {
     return {
       log,
       onChange: broadcast,
+      onLive: (b) => send(() => ({ type: 'live', live: b.live() })),
       makeAgent: (p, resume) => deps.makeAgent(id, p, resume),
       describeAgent: (pid, kind) => deps.describeAgent(id, pid, kind),
     };
   }
 
   function broadcast(b: BoardRoom): void {
-    send({ type: 'room', summary: b.summary(), room: b.snapshot() });
+    send(() => ({ type: 'room', summary: b.summary(), room: b.snapshot() }));
     for (const fn of listeners) fn();
   }
 
@@ -250,9 +254,11 @@ export function createBoard(deps: BoardDeps) {
   function agentSpec(raw: any, field: string): AgentSpec {
     const info = deps.agentInfo.find((a) => a.kind === raw?.kind);
     if (!info) throw new HttpError(400, `${field}: choose an agent (${deps.agentInfo.map((a) => a.kind).join(', ')}).`);
-    if (!info.available) throw new HttpError(400, `${field}: ${info.label} was not found on this machine.`);
+    if (!info.available) throw new HttpError(400, `${field}: ${info.problem ?? `${info.label} was not found on this machine.`}`);
     const model = text(raw.model, 100, `${field} model`).trim();
     if (model && !/^[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(model)) throw new HttpError(400, `${field} model name has unexpected characters.`);
+    const problem = info.models.find((m) => m.id === model)?.problem;
+    if (problem) throw new HttpError(400, `${field}: ${problem}`);
     return {
       kind: info.kind,
       model,
@@ -330,6 +336,15 @@ export function createBoard(deps: BoardDeps) {
       waitEnded?.(held && !gone.signal.aborted);
       if (name !== 'list_rooms') broadcastConnections(); // it may have joined a room
     }
+  }
+
+  /** Runs one of geotalk's tools for an agent geotalk runs. The key says whose turn it is, and is good for nothing else. */
+  function callRoomTool(name: string, body: any): Record<string, unknown> {
+    for (const b of rooms.values()) {
+      const me = b.toolCall(body?.key);
+      if (me) return runRoomTool(b, me, name, body?.args, tools);
+    }
+    throw new HttpError(409, TURN_OVER);
   }
 
   async function setups(): Promise<Setup[]> {
@@ -432,6 +447,12 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
+    const inTurn = path.match(/^\/api\/turn\/([a-z_]+)$/);
+    if (req.method === 'POST' && inTurn) {
+      json(res, 200, callRoomTool(inTurn[1], await readJson(req)));
+      return;
+    }
+
     if (req.method === 'GET' && path === '/api/connections') {
       const setup = await setups(); // this takes a moment, so the live part is read after it
       json(res, 200, { apps: appStates(), setup });
@@ -479,7 +500,7 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit|approve-changes|remove|let-back)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|share|read|rename|pause|resume|stop|stop-reply|limit|more|app-limit|approve-changes|remove|let-back)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
@@ -508,6 +529,9 @@ export function createBoard(deps: BoardDeps) {
         case 'post':
           json(res, 201, b.post(who(body), body?.text, body?.visibility ?? 'room', { to: body?.to }));
           return;
+        case 'share':
+          json(res, 201, b.share(body?.entry, body?.text));
+          return;
         case 'read':
           json(res, 200, b.readAs(who(body)));
           return;
@@ -522,6 +546,9 @@ export function createBoard(deps: BoardDeps) {
           break;
         case 'stop':
           b.stop();
+          break;
+        case 'stop-reply':
+          b.stopReply();
           break;
         case 'limit':
           b.setTurnLimit(Number(body?.turnLimit));
@@ -575,20 +602,25 @@ export function createBoard(deps: BoardDeps) {
     rooms,
     archives,
     connections,
+    /** Tells open pages that something in `agentInfo` is different now. */
+    agentsChanged(): void {
+      send(() => ({ type: 'agents', agents: deps.agentInfo }));
+    },
     /** Call once listening: requests must name this port in their Host header (and Origin, if any). */
     setPort(port: number): void {
       allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
       allowedOrigins = new Set([...allowedHosts].map((h) => `http://${h}`));
     },
-    /** Stops replies in progress, so agent processes don't outlive the server. */
-    shutdown(): void {
+    /** Stops replies in progress. Resolves when their programs are gone and their logs complete, so nothing outlives the server. */
+    async shutdown(): Promise<void> {
       stopping = true;
       clearInterval(keepAlive);
       clearInterval(expiry);
       for (const call of inProgress) call.abort(SHUTDOWN);
-      for (const b of rooms.values()) if (b.status === 'running' || b.status === 'pausing') b.stop();
+      for (const b of rooms.values()) b.suspend();
       for (const res of clients) res.end();
       clients.clear();
+      await Promise.all([...rooms.values()].map((b) => b.settled()));
     },
   };
 }

@@ -2,6 +2,7 @@ import { useRef, useState, type FormEvent } from 'react';
 import { api, errorText } from '../api.ts';
 import { letter } from '../format.ts';
 import type { Boot, RoomSnapshot } from '../types.ts';
+import { AgentNotes, AgentPicker } from './AgentPicker.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
 
 interface Row {
@@ -61,6 +62,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
 
       <fieldset className="agents">
         <legend>Agents geotalk runs, in speaking order</legend>
+        <AgentNotes agents={boot.agents} />
         {rows.length === 0 && <p className="hint">None. You and any participant that joins post and read through the routes.</p>}
         <ol>
           {rows.map((r, i) => (
@@ -68,16 +70,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
               <fieldset className={`slot c${i % 6}`}>
                 <legend>Agent {letter(i)}</legend>
                 <div className="row">
-                  <label>
-                    Agent
-                    <select value={r.kind} onChange={(e) => update(r.key, { kind: e.target.value, model: '' })}>
-                      {boot.agents.map((a) => (
-                        <option key={a.kind} value={a.kind} disabled={!a.available} title={a.version ? `${a.version}\n${a.path}` : undefined}>
-                          {a.available ? a.label : `${a.label} (not found)`}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <AgentPicker agents={boot.agents} value={r.kind} onChange={(kind) => update(r.key, { kind, model: '' })} />
                   <ModelPicker key={r.kind} agent={boot.agents.find((a) => a.kind === r.kind)} value={r.model} onChange={(model) => update(r.key, { model })} />
                 </div>
                 <label>
@@ -120,7 +113,7 @@ export function NewRoomForm({ boot, onCreated, onCancel }: { boot: Boot; onCreat
       <label className="check">
         <input type="checkbox" checked={announceLabels} onChange={(e) => setAnnounceLabels(e.target.checked)} />
         <span>
-          Tell each agent its label <span className="hint">(adds “You are Agent A. Each message below is labeled with its sender.” to its first input)</span>
+          Tell each agent its label <span className="hint">(adds “You are Agent A.” and how messages are labeled to its first input)</span>
         </span>
       </label>
       <label>

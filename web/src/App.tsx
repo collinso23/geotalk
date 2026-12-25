@@ -12,16 +12,28 @@ import { RoomList } from './components/RoomList.tsx';
 import { RoomOptions } from './components/RoomOptions.tsx';
 import { RoomView } from './components/RoomView.tsx';
 import { Panel, PanelArea, PanelsMenu } from './panels/Panels.tsx';
-import type { AppState, Boot, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
+import type { AgentInfo, AppState, Boot, LivePieces, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
 
 type Live = 'connecting' | 'live' | 'reconnecting';
-type LiveEvent = { type: 'room'; summary: RoomSummary; room: RoomSnapshot } | { type: 'connections'; apps: AppState[] };
+type LiveEvent =
+  | { type: 'room'; summary: RoomSummary; room: RoomSnapshot }
+  | { type: 'live'; live: LivePieces }
+  | { type: 'agents'; agents: AgentInfo[] }
+  | { type: 'connections'; apps: AppState[] };
 
 /** The views with `next` in place, unless a newer state of that room is already there. */
 function withView(prev: Record<string, View>, next: View): Record<string, View> {
   const known = prev[next.id];
   if (known && !known.readOnly && !next.readOnly && known.revision > next.revision) return prev;
   return { ...prev, [next.id]: next };
+}
+
+/** The views with the latest pieces of a turn in progress. Those of a turn that isn't shown any more, or not yet, are left out: the room itself follows. */
+function withPieces(prev: Record<string, View>, { id, revision, participant, turn, pieces }: LivePieces): Record<string, View> {
+  const known = prev[id];
+  if (!known || known.readOnly || !known.active || known.revision > revision) return prev;
+  if (known.active.participant !== participant || known.active.turn !== turn) return prev;
+  return { ...prev, [id]: { ...known, revision, active: { ...known.active, pieces } } };
 }
 
 export function App() {
@@ -40,10 +52,13 @@ export function App() {
   const summariesRef = useRef(summaries);
   summariesRef.current = summaries;
 
-  /** Read out by screen readers (the live region at the bottom of the page). */
+  /** Read out by screen readers (the live region at the bottom of the page). What comes at the same moment is read together. */
+  const toRead = useRef<string[]>([]);
   const announce = useCallback((text: string) => {
+    toRead.current.push(text);
+    if (toRead.current.length > 1) return;
     setAnnouncement('');
-    setTimeout(() => setAnnouncement(text), 50);
+    setTimeout(() => setAnnouncement(toRead.current.splice(0).join(' ')), 50);
   }, []);
 
   const loadState = useCallback(async () => {
@@ -88,6 +103,8 @@ export function App() {
     source.onmessage = (e) => {
       const data = JSON.parse(e.data) as LiveEvent;
       if (data.type === 'connections') setApps(data.apps);
+      if (data.type === 'live') setViews((prev) => withPieces(prev, data.live));
+      if (data.type === 'agents') setBoot((prev) => prev && { ...prev, agents: data.agents });
       if (data.type !== 'room') return;
       const before = summariesRef.current[data.room.id];
       // The open room reads its new messages out itself (RoomView).

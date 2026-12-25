@@ -3,7 +3,7 @@ import { api, errorText } from '../api.ts';
 import { sessionDoing, sessionOf, useNow } from '../format.ts';
 import type { AppState, Entry, ParticipantView, RoomSnapshot } from '../types.ts';
 
-const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
+export const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
 
 function hint(room: RoomSnapshot, picked: ParticipantView[]): string {
   const hasAgents = room.participants.some((p) => p.agent);
@@ -21,7 +21,7 @@ function hint(room: RoomSnapshot, picked: ParticipantView[]): string {
     case 'finished':
       return 'Turn limit reached. Post if you like, then use More turns to let the agents go on.';
     case 'failed':
-      return `Resume retries ${next} with the same input.`;
+      return `Resume lets ${next} try again, with your post if you write one.`;
     case 'stopped':
       return 'This room has ended.';
     default:

@@ -7,7 +7,8 @@ import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PROJECT_ROOT } from '../src/config.ts';
+import { EchoAgent } from '../src/agents.ts';
+import { PROJECT_ROOT, type AgentInfo } from '../src/config.ts';
 import { Installer, type RunResult } from '../src/install.ts';
 import { startBoard } from './board-server.ts';
 
@@ -404,6 +405,54 @@ test('a page hears which sessions are open as soon as it connects', async () => 
       if (seen.includes('"type":"connections"')) break;
     }
     assert.match(seen, /"client":"Codex 1"/);
+  } finally {
+    stop.abort();
+    await s.close();
+  }
+});
+
+test('sharing a note and stopping a reply over the routes', async () => {
+  const s = await startBoard(tempRuns(), { deps: () => ({ describeAgent: () => ({ tools: ['post_message', 'read_messages'] }), makeAgent: () => new EchoAgent(60_000) }) });
+  try {
+    const { id } = (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }] })).body;
+    await s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Go' });
+    const stopped = await s.call('POST', `/api/rooms/${id}/stop-reply`, {});
+    assert.deepEqual([stopped.status, stopped.body.status], [200, 'paused']);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/stop-reply`, {})).status, 409);
+    const b = s.board.rooms.get(id)!;
+    await b.settled();
+    const note = b.room.post('A', 'One. Two. Three.', { visibility: 'private', observed: 'stream' });
+    const shared = await s.call('POST', `/api/rooms/${id}/share`, { entry: note.seq, text: 'Two.' });
+    assert.deepEqual([shared.status, shared.body.author, shared.body.text, shared.body.shares.what], [201, 'you', 'Two.', "part of Agent A's note"]);
+    const wrong = await s.call('POST', `/api/rooms/${id}/share`, { entry: note.seq, text: 'Four.' });
+    assert.deepEqual([wrong.status, wrong.body.error], [400, "That text isn't in the note. Choose a part exactly as it is written there."]);
+    assert.equal((await s.call('POST', `/api/rooms/${id}/share`, { entry: String(note.seq), text: 'Two.' })).status, 404);
+  } finally {
+    await s.close();
+  }
+});
+
+test('an agent or model that may not run is refused with its reason, and open pages hear of a change', async () => {
+  const agentInfo: AgentInfo[] = [
+    { kind: 'claude', label: 'Claude Code', path: 'x', version: '1', available: false, problem: "Claude Code 1 didn't pass.", models: [] },
+    { kind: 'codex', label: 'Codex', path: 'x', version: '1', available: true, models: [{ id: 'good', label: 'Good' }, { id: 'bad', label: 'Bad', problem: "Bad didn't pass." }] },
+  ];
+  const s = await startBoard(tempRuns(), { deps: () => ({ agentInfo }) });
+  const stop = new AbortController();
+  try {
+    const add = (agent: object) => s.call('POST', '/api/rooms', { agents: [agent] });
+    assert.deepEqual((await add({ kind: 'claude' })).body, { error: "Agent 1: Claude Code 1 didn't pass." });
+    assert.deepEqual((await add({ kind: 'codex', model: 'bad' })).body, { error: "Agent 1: Bad didn't pass." });
+    assert.equal((await add({ kind: 'codex', model: 'good' })).status, 201);
+    const res = await fetch(`http://127.0.0.1:${s.port}/api/events`, { signal: stop.signal });
+    agentInfo[0].available = true;
+    let seen = '';
+    for await (const chunk of res.body!) {
+      if (!seen) s.board.agentsChanged(); // once the page is connected
+      seen += Buffer.from(chunk).toString();
+      if (seen.includes('"type":"agents"')) break;
+    }
+    assert.match(seen, /"type":"agents","agents":\[\{"kind":"claude","label":"Claude Code","path":"x","version":"1","available":true/);
   } finally {
     stop.abort();
     await s.close();
