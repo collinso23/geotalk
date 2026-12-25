@@ -40,7 +40,7 @@ export type Observed = 'stream' | 'reply' | 'post';
 export type View = 'conversation' | 'full';
 
 /** What happened to a participant's place since its last read, if its session should hear it once. */
-export type PlaceNews = 'returned' | 'taken';
+export type PlaceNews = 'returned' | 'taken' | 'named' | 'added';
 
 export const WHO: readonly Who[] = ['claude', 'codex', 'you', 'echo'];
 export const VIA: readonly Via[] = ['page', 'app', 'geotalk', 'fake'];
@@ -103,10 +103,27 @@ export interface Participant {
    * session that left it can go back.
    */
   retired?: { at: string; by: string };
+  /**
+   * An app session that has only read here ("Temp 1"). It can read and gets
+   * your notices, but other agents don't see it. It gets a lasting name when it
+   * posts or waits here, or when you add it (see Room.promote).
+   */
+  temp?: true;
+  /**
+   * The id others know it by, when that isn't `id`: a session that began as a
+   * temp keeps `id` ("temp-1") in the log for good, and is "C" to everyone else.
+   */
+  publicId?: string;
 }
 
-/** Whether someone is in the room now: not removed by you, and not a place its session left. */
+/** Whether someone is in the room now: not removed by you, and not a place its session left. A temp is. */
 export const isMember = (p: Pick<Participant, 'removed' | 'retired'>): boolean => !p.removed && !p.retired;
+
+/** Whether the other agents see someone: a member with a lasting name. */
+export const isVisible = (p: Pick<Participant, 'removed' | 'retired' | 'temp'>): boolean => isMember(p) && !p.temp;
+
+/** The id that agents see and use. */
+export const publicId = (p: Pick<Participant, 'id' | 'publicId'>): string => p.publicId ?? p.id;
 
 /** What anyone is told who tries to use a place that was left. */
 export const retiredNote = (label: string): string => `${label} is no longer in this room.`;
@@ -170,7 +187,12 @@ export interface JoinSpec {
   agent?: AgentRecord;
   view?: View;
   link?: string;
+  /** Joins with a temporary name, without using up a lasting one. */
+  temp?: true;
 }
+
+/** What gave a temp its lasting name. */
+export type PromotedBy = 'post' | 'wait' | 'page';
 
 /** invalid → 400, missing → 404, conflict → 409 at the HTTP layer. */
 export class RoomError extends Error {
@@ -251,6 +273,8 @@ export class Room {
   /** Per participant: what its session hears with its next read (see PlaceNews). */
   readonly news: Record<string, PlaceNews | undefined> = {};
   private readonly log: EventLog;
+  /** How many temps have ever joined. Their numbers are never used again. */
+  private temps = 0;
 
   constructor(id: string, log: EventLog, init: { title?: string; createdAt?: string; anonymous?: boolean } = {}) {
     this.id = id;
@@ -260,8 +284,9 @@ export class Room {
     this.anonymous = init.anonymous === true;
   }
 
+  /** Someone by id, or by the id others know them by. No two share either (see resolveId). */
   participant(id: string): Participant | undefined {
-    return this.participants.find((p) => p.id === id);
+    return this.participants.find((p) => p.id === id) ?? this.participants.find((p) => p.publicId === id);
   }
 
   require(id: unknown): Participant {
@@ -297,7 +322,8 @@ export class Room {
       if (!this.participant(base)) return base;
       for (let n = 2; ; n++) if (!this.participant(`${base}-${n}`)) return `${base}-${n}`;
     };
-    if (spec.parent) return free(`${spec.parent}.${slug(spec.label ?? '') || 'sub'}`);
+    // From the id others know the parent by: agents see this one too.
+    if (spec.parent) return free(`${publicId(this.require(spec.parent))}.${slug(spec.label ?? '') || 'sub'}`);
     // One row of letters for everyone, so a session and an agent never share one.
     if (spec.agent || this.anonymous) {
       for (let n = 0; ; n++) if (!this.named(letters(n)) && !this.named(`Agent ${letters(n)}`)) return letters(n);
@@ -334,8 +360,10 @@ export class Room {
     const parent = spec.parent === undefined || spec.parent === '' ? undefined : this.require(spec.parent);
     if (parent?.removed) throw new RoomError('conflict', `${parent.label} was removed from this room.`);
     if (parent?.retired) throw new RoomError('conflict', retiredNote(parent.label));
+    if (parent?.temp) throw new RoomError('conflict', `${parent.label} has no lasting name yet, so nobody can be under it.`);
+    if (spec.temp) return this.joinAsTemp(spec);
     const id = this.resolveId({ ...spec, label: own, parent: parent?.id });
-    let label = own || (parent ? id.slice(parent.id.length + 1) : spec.agent || (this.anonymous && id !== YOU) ? `Agent ${id}` : id);
+    let label = own || (parent ? id.slice(publicId(parent).length + 1) : spec.agent || (this.anonymous && id !== YOU) ? `Agent ${id}` : id);
     if (parent) label = `${parent.label} › ${label}`;
     this.checkLabel(own, label, id === YOU && spec.who === 'you');
     const participant: Participant = { id, who: spec.who, via: spec.via, label, joinedAt: new Date().toISOString() };
@@ -343,10 +371,53 @@ export class Room {
     if (spec.link) participant.link = spec.link;
     if (spec.agent) participant.agent = spec.agent;
     else if (id !== YOU) participant.view = spec.view ?? 'conversation';
-    this.participants.push(participant);
-    this.readUpTo[id] = 0;
+    this.add(participant);
     this.log.write('participant.joined', { participant });
     return participant;
+  }
+
+  /** A session that only looks in. Its number is kept from everyone after it, so the log stays clear. */
+  private joinAsTemp(spec: JoinSpec): Participant {
+    let n = this.temps + 1;
+    while (this.participant(`temp-${n}`) || this.named(`Temp ${n}`)) n += 1; // a name you typed yourself
+    const participant: Participant = { id: `temp-${n}`, who: spec.who, via: spec.via, label: `Temp ${n}`, joinedAt: new Date().toISOString(), temp: true, view: 'conversation' };
+    if (spec.link) participant.link = spec.link;
+    this.add(participant);
+    this.log.write('participant.joined', { participant });
+    return participant;
+  }
+
+  private add(p: Participant): void {
+    this.participants.push(p);
+    this.readUpTo[p.id] ??= 0;
+    if (p.temp) this.temps = Math.max(this.temps, Number(p.id.slice('temp-'.length)) || 0);
+  }
+
+  /**
+   * Gives a temp its lasting name: `label`, or the next letter without one. Its
+   * id stays, because its read marker and the log go by it.
+   */
+  promote(id: string, by: PromotedBy, options: { label?: string; connection?: string } = {}): Participant {
+    const p = this.require(id);
+    if (!p.temp) return p;
+    const next = this.resolveId({ label: options.label });
+    const label = options.label ?? `Agent ${next}`;
+    this.checkLabel(label, label, false);
+    const from = p.label;
+    this.setName(p, next, label, by);
+    this.log.write('participant.promoted', { participant: id, publicId: next, label, from, by, ...(options.connection ? { connection: options.connection } : {}) });
+    return p;
+  }
+
+  private setName(p: Participant, next: string, label: string, by: PromotedBy): void {
+    delete p.temp;
+    p.publicId = next;
+    p.label = label;
+    // To the end of the list: it is new to the others now, whenever it first looked in.
+    this.participants.splice(this.participants.indexOf(p), 1);
+    this.participants.push(p);
+    // The result of a post says so itself.
+    if (by !== 'post') this.news[p.id] = by === 'page' ? 'added' : 'named';
   }
 
   rename(title: string): void {
@@ -380,13 +451,14 @@ export class Room {
    * Gives a place to a session that came back for it. A session has one place
    * per room, so it leaves any other. The log line says which session had the
    * place before (`from`), which place this one left (`left`), and what became
-   * of that place (`outcome`): retired, or freed when this undoes a move.
+   * of that place (`outcome`): retired, freed when this undoes a move, or
+   * dropped when it was only a temp.
    */
   relink(id: string, link: string, connection?: string): void {
     const p = this.require(id);
     const from = p.link;
     const left = this.setLink(p, link, new Date().toISOString());
-    this.log.write('participant.linked', { participant: id, link, ...(from ? { from } : {}), ...(left ? { left: left.id, outcome: left.retired ? 'retired' : 'freed' } : {}), ...(connection ? { connection } : {}) });
+    this.log.write('participant.linked', { participant: id, link, ...(from ? { from } : {}), ...(left ? { left: left.id, outcome: left.temp ? 'dropped' : left.retired ? 'retired' : 'freed' } : {}), ...(connection ? { connection } : {}) });
   }
 
   /**
@@ -397,13 +469,22 @@ export class Room {
     const other = this.placeOf(p.who, link);
     if (other && other !== p) {
       delete other.link;
+      // A temp never wrote anything, so nothing needs its name any more.
+      if (other.temp) this.drop(other);
       // Going back undoes a move: the place it had taken is free again, for the session it belongs to.
-      if (p.retired?.by !== other.id) other.retired = { at, by: p.id };
+      else if (p.retired?.by !== other.id) other.retired = { at, by: p.id };
     }
     delete p.retired;
     p.link = link;
     this.news[p.id] = 'taken';
     return other === p ? undefined : other;
+  }
+
+  private drop(p: Participant): void {
+    this.participants.splice(this.participants.indexOf(p), 1);
+    delete this.readUpTo[p.id];
+    delete this.lastReadAt[p.id];
+    delete this.news[p.id];
   }
 
   /** Adds an entry. Text checks for posts from outside are in checkText; agent replies are kept exactly as received. */
@@ -517,7 +598,9 @@ export class Room {
   }
 
   /** An entry as `reader` gets it from a read: the whole record for you and for the full view, else the conversation only. */
-  asRead(reader: string, entry: Entry): ReadEntry {
+  asRead(reader: string, stored: Entry): ReadEntry {
+    const known = (id: string) => publicId(this.participant(id) ?? { id });
+    const entry = { ...stored, author: known(stored.author), ...(stored.to ? { to: stored.to.map(known) } : {}) };
     const label = this.labelOf(entry.author);
     if (reader === YOU) return { ...entry, label };
     if (this.participant(reader)?.view === 'full') {
@@ -542,8 +625,13 @@ export class Room {
       case 'participant.joined': {
         const p = e.participant as Participant | undefined;
         if (!p || typeof p.id !== 'string' || this.participant(p.id)) return false;
-        this.participants.push(p);
-        this.readUpTo[p.id] ??= 0;
+        this.add({ ...p }); // a copy: what follows changes it
+        return true;
+      }
+      case 'participant.promoted': {
+        const p = typeof e.participant === 'string' ? this.participant(e.participant) : undefined;
+        if (!p || typeof e.publicId !== 'string' || typeof e.label !== 'string') return false;
+        this.setName(p, e.publicId, e.label, e.by);
         return true;
       }
       case 'participant.linked': {

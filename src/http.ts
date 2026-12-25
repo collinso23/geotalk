@@ -15,8 +15,8 @@ import { Connections, connectionsLog, linkOf, type AppConnections, type Caller }
 import type { Installer, Setup, Target } from './install.ts';
 import { JsonlLog, readLog } from './log.ts';
 import { RoomNumbers } from './numbers.ts';
-import { isMember, LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
-import { APPS, isApp, isRoom, joined, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
+import { isVisible, LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
+import { addSession, APPS, isApp, isRoom, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
   /** This is the test board, not the one to use every day. Only the name on the page differs. */
@@ -185,7 +185,7 @@ export function createBoard(deps: BoardDeps) {
       ...c,
       sessions: knownSessions(c),
       rooms: [...rooms.values()]
-        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app && isMember(p)))
+        .filter((b) => b.room.participants.some((p) => p.via === 'app' && p.who === c.app && isVisible(p)))
         .map((b) => ({ id: b.id, number: b.number, title: b.room.title || 'Untitled room' }))
         .sort((a, b) => b.id.localeCompare(a.id)),
     }));
@@ -317,7 +317,7 @@ export function createBoard(deps: BoardDeps) {
     const waitEnded = waits ? connections.listening(caller) : undefined;
     let held = true;
     try {
-      const result = await runTool({ name, app: caller.app, args: body?.args, link: linkOf(caller), connection: caller.connection, signal: gone.signal, holdMs: Number(body?.holdMs ?? 0) || 0 }, tools);
+      const result = await runTool({ name, app: caller.app, args: body?.args, link: linkOf(caller), connection: caller.connection, signal: gone.signal, holdMs: Number(body?.holdMs ?? 0) || 0, continued: body?.continued === true }, tools);
       held = result.status === 'waiting';
       return result;
     } catch (err) {
@@ -493,8 +493,9 @@ export function createBoard(deps: BoardDeps) {
             const app = connections.appOf(link);
             if (!app) throw new HttpError(409, "That session isn't connected any more.");
             if (b.room.placeOf(app, link)?.removed) throw new HttpError(409, 'You removed that session from this room. Press "Let back in" beside its name.');
-            if (b.room.placeOf(app, link)) throw new HttpError(409, 'That session is already in this room.');
-            json(res, 201, joined(b, { app, link }));
+            const place = b.room.placeOf(app, link);
+            if (place && !place.temp) throw new HttpError(409, 'That session is already in this room.');
+            json(res, 201, addSession(b, { app, link }));
             broadcastConnections();
             return;
           }

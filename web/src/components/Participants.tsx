@@ -22,10 +22,13 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
     return `${appName(p.who)} · ${sessionDoing(s, now)}${s && !s.connected ? ' (session closed)' : ''}`;
   };
   const left = room.participants.filter((p) => p.retired);
+  const temps = room.participants.filter((p) => p.temp);
+  const remove = (p: ParticipantView) =>
+    p.id !== 'you' && room.status !== 'stopped' && <RemoveButton room={room} person={p} doing={doingText(room, p, sessionOf(apps, p), now)} announce={announce} onUpdate={onUpdate} />;
   return (
     <div className="participants">
       <ul>
-        {room.participants.filter((p) => !p.retired).map((p) => (
+        {room.participants.filter((p) => !p.retired && !p.temp).map((p) => (
           <li key={p.id} className={`person person-${colorOf(room, p.id)}${p.removed ? ' removed' : ''}`}>
             <span className="who">{p.label}</span>
             <span className="hint">
@@ -48,10 +51,26 @@ export function Participants({ room, boot, apps, announce, onUpdate }: Props) {
                 {p.askedFor.who === p.who ? 'To hand the place over, close this session, then ask again in the other one.' : `Only another ${appName(p.who)} session could take it.`}
               </p>
             )}
-            {p.id !== 'you' && room.status !== 'stopped' && <RemoveButton room={room} person={p} doing={doingText(room, p, sessionOf(apps, p), now)} announce={announce} onUpdate={onUpdate} />}
+            {remove(p)}
           </li>
         ))}
       </ul>
+      {temps.length > 0 && (
+        <details className="extras">
+          <summary>Looking in ({temps.length})</summary>
+          <p className="hint">Sessions that have only read here. Agents don’t see them. Each gets a lasting name when it posts or waits here, or when you add it below.</p>
+          <ul>
+            {temps.map((p) => (
+              <li key={p.id} className={`person temp${p.removed ? ' removed' : ''}`}>
+                <span className="who">{p.label}</span>
+                <span className="hint">{appName(p.who)}{sessionOf(apps, p)?.connected ? '' : ' (session closed)'}</span>
+                <span className="hint which">{p.removed ? `removed ${fmtTime(p.removed.at)}: can’t read or post here` : whichSession(room, p, sessionOf(apps, p))}</span>
+                {remove(p)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {left.length > 0 && (
         <details className="extras">
           <summary>Left behind ({left.length})</summary>
@@ -82,6 +101,8 @@ function whichSession(room: RoomSnapshot, p: ParticipantView, s: KnownSession | 
   const elsewhere = (s?.places ?? []).filter((x) => x.id !== room.id).map((x) => `${x.label} in Room ${x.number}`);
   const more = elsewhere.length > 3 ? ` and ${elsewhere.length - 3} more` : '';
   return [
+    // The name it told you while it was only looking in, so you can still match its window.
+    ...(p.publicId ? [`came in as Temp ${p.id.slice('temp-'.length)}`] : []),
     !cameIn ? 'added, hasn’t come in yet' : s?.lastUsedAt ? `last used geotalk ${fmtWhen(s.lastUsedAt)}` : 'no session known',
     ...(elsewhere.length > 0 ? [`also ${elsewhere.slice(0, 3).join(', ')}${more}`] : []),
   ].join(' · ');
@@ -141,7 +162,7 @@ function sessionsToAdd(apps: AppState[], room: RoomSnapshot, now: number) {
   const found: { link: string; name: string; doing: string }[] = [];
   for (const a of apps.filter((x) => x.on)) {
     for (const s of a.sessions) {
-      if (!s.connected || !s.lastUsedAt || room.participants.some((p) => p.link === s.link)) continue;
+      if (!s.connected || !s.lastUsedAt || room.participants.some((p) => p.link === s.link && !p.temp)) continue;
       const [place] = s.places;
       const where = place ? `${place.label} in Room ${place.number}` : `in no room yet, last used ${fmtTime(s.lastUsedAt)}`;
       found.push({ link: s.link, name: `${a.label}, ${where}`, doing: sessionDoing(s, now) });

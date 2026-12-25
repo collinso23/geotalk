@@ -11,12 +11,14 @@
 
 import { randomBytes } from 'node:crypto';
 import { AbortedError, AgentError, type Agent, type AgentKind, type AgentResume, type Usage } from './agents.ts';
+import { APP_LABEL, isApp } from './apps.ts';
 import {
   ANONYMOUS_NOTE,
   checkText,
   checkTitle,
   firstChars,
   isMember,
+  isVisible,
   LOG_FORMAT,
   REMOVED_NOTE,
   retiredNote,
@@ -28,6 +30,7 @@ import {
   type EventLog,
   type LoggedEvent,
   type Participant,
+  type PromotedBy,
   type ReadEntry,
   type View,
   type Visibility,
@@ -99,6 +102,8 @@ export interface GuestSpec {
   view?: View;
   /** The session it belongs to (see Participant.link). */
   link?: string;
+  /** A session that only looks in (see Participant.temp). */
+  temp?: true;
 }
 
 export interface Hooks {
@@ -282,11 +287,29 @@ export class BoardRoom {
       if (this.settings.anonymous && spec.view === 'full') {
         throw new RoomError('invalid', 'This room is anonymous, and the full view shows models and commands. Choose the conversation view.');
       }
-      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view, link: spec.link });
+      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view, link: spec.link, temp: spec.temp });
     }
     this.changed();
     if (p.agent) this.wake(`${p.label} joined.`);
     return p;
+  }
+
+  /** The name an app's session gets here: the next letter in an anonymous room, otherwise "Claude app", "Claude app 2" and so on. */
+  appLabel(who: Who): string | undefined {
+    if (this.settings.anonymous || !isApp(who)) return undefined;
+    let label = APP_LABEL[who];
+    for (let n = 2; this.room.named(label); n++) label = `${APP_LABEL[who]} ${n}`;
+    return label;
+  }
+
+  /** Gives a session that only looked in its lasting name (see Room.promote). */
+  promote(id: string, by: PromotedBy, connection?: string): void {
+    const p = this.room.require(id);
+    if (!p.temp) return;
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    this.noteReopen();
+    this.room.promote(p.id, by, { label: this.appLabel(p.who), connection });
+    this.changed();
   }
 
   /** A name typed by hand could say which app or model someone is. */
@@ -321,7 +344,7 @@ export class BoardRoom {
     this.noteReopen();
     this.room.remove(p.id);
     this.asked.delete(p.id);
-    this.notice(PEOPLE_NOTICE.removed(p.label), []);
+    if (!p.temp) this.notice(PEOPLE_NOTICE.removed(p.label), []); // the others never saw a temp
     if (this.active?.participant === p.id) this.active.controller.abort();
     this.changed();
   }
@@ -333,7 +356,7 @@ export class BoardRoom {
     if (!p.removed) return;
     this.noteReopen();
     this.room.letBack(p.id);
-    this.notice(PEOPLE_NOTICE.returned(p.label), []);
+    if (!p.temp) this.notice(PEOPLE_NOTICE.returned(p.label), []);
     this.changed();
     if (p.agent) this.wake(`${p.label} is back.`);
   }
@@ -384,8 +407,9 @@ export class BoardRoom {
       throw new RoomError('conflict', this.appLimitReason());
     }
     this.noteReopen();
+    if (p.temp) this.promote(p.id, 'post', options.connection); // only now: a refused post uses up no name
     const extra = { ...(to ? { to } : {}), ...(options.connection ? { connection: options.connection } : {}) };
-    const entry = this.room.post(author, body, { visibility, observed: 'post', extra });
+    const entry = this.room.post(p.id, body, { visibility, observed: 'post', extra });
     this.changed();
     if (entry.visibility === 'room') this.wake(`New post from ${p.label}.`);
     return entry;
@@ -395,10 +419,19 @@ export class BoardRoom {
     if (to === undefined) return undefined;
     if (!Array.isArray(to) || to.length === 0) throw new RoomError('invalid', '"to" must be a list of participants.');
     if (visibility === 'private') throw new RoomError('invalid', "A private entry can't be addressed to anyone: nobody else in the room sees it.");
-    const ids = [...new Set(to.map((id) => this.room.require(id).id))];
+    const ids = [
+      ...new Set(
+        to.map((id) => {
+          const p = this.room.require(id);
+          // The same words as for someone who isn't there.
+          if (p.temp) throw new RoomError('missing', `No participant "${String(id)}" in this room.`);
+          return p.id;
+        }),
+      ),
+    ];
     const gone = ids.map((id) => this.room.require(id)).find((p) => !isMember(p));
     if (gone) throw new RoomError('conflict', `${gone.removed ? `The Mediator removed ${gone.label} from this room.` : retiredNote(gone.label)} Leave that name out of "to".`);
-    if (ids.includes(author)) throw new RoomError('invalid', "A post can't be addressed to its own author.");
+    if (ids.includes(this.room.require(author).id)) throw new RoomError('invalid', "A post can't be addressed to its own author.");
     return ids;
   }
 
@@ -441,13 +474,14 @@ export class BoardRoom {
   }
 
   /**
-   * A read through the routes or the board tools: what's new to `reader`, in its
+   * A read through the routes or the board tools: what's new to `as`, in its
    * view (see Room.asRead). With `rereadFrom`, everything it may see from that
    * number on, its own posts included. `maxChars` returns the first part only;
    * `remaining` says how many entries are left.
    */
-  readAs(reader: string, options: { rereadFrom?: number; maxChars?: number; connection?: string } = {}): { entries: ReadEntry[]; from: number; to: number; remaining: number } {
-    const p = this.room.require(reader);
+  readAs(as: string, options: { rereadFrom?: number; maxChars?: number; connection?: string } = {}): { entries: ReadEntry[]; from: number; to: number; remaining: number } {
+    const p = this.room.require(as);
+    const reader = p.id; // markers go by this one, also when asked for by the id others see
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which reads for it at its turns.`);
     if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
     if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
@@ -583,7 +617,7 @@ export class BoardRoom {
       title: this.room.title || 'Untitled room',
       createdAt: this.room.createdAt,
       restored: this.restored,
-      participantCount: this.room.participants.filter(isMember).length,
+      participantCount: this.room.participants.filter(isVisible).length,
       agentCount: this.agentIds().length,
       entryCount: this.room.entries.length,
       lastAt: last?.at ?? null,

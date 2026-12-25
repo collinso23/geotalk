@@ -364,7 +364,11 @@ test('you can add a connected session to a room, and the page can tell which one
     assert.equal((await add(two)).status, 409, 'it has not used geotalk yet');
     await tool('read_messages', { room: 1 });
     const first = await session();
-    assert.deepEqual(first.places, [{ id: one, number: 1, label: 'Agent A' }]);
+    assert.deepEqual(first.places, [{ id: one, number: 1, label: 'Temp 1' }]);
+    assert.deepEqual((await s.call('GET', '/api/connections')).body.apps[0].rooms, [], 'it has only looked in');
+    const seated = await add(one);
+    assert.deepEqual([seated.status, seated.body.label, seated.body.temp], [201, 'Agent A', undefined], 'adding one that looked in gives it a lasting name');
+    assert.match((await tool('read_messages', { room: 1 })).body.your_place, /The Mediator has added you to this room/);
     assert.deepEqual([first.connected, Date.now() - Date.parse(first.lastUsedAt) < 60_000], [true, true]);
 
     const waiting = tool('wait_for_messages', {}, { holdMs: 5_000 });
@@ -376,7 +380,7 @@ test('you can add a connected session to a room, and the page can tell which one
     assert.deepEqual((await session()).places.map((p: any) => p.number), [2, 1], 'its latest room first');
     assert.match((await add(two)).body.error, /already in this room/);
     assert.match((await add(one, 'someone-else')).body.error, /isn't connected/);
-    assert.equal((await tool('read_messages', { room: 2 }, { session: undefined, connection: 'conn-99999' })).body.you_are, 'Agent B');
+    assert.equal((await tool('read_messages', { room: 2 }, { session: undefined, connection: 'conn-99999' })).body.you_are, 'Temp 1');
 
     // Asking for a place in use: refused as always, and only you see that someone asked.
     const asked = await tool('read_messages', { room: 2, as: 'Agent A' }, { session: undefined, connection: 'conn-99999' });
@@ -402,13 +406,15 @@ test('the log has the real reason a place was refused, and the agent does not; s
   try {
     await s.call('POST', '/api/rooms', {});
     const as = (app: string, session: string, args: object = {}) => s.call('POST', '/api/tools/read_messages', { as: app, connection: `conn-${session}`, session, args: { room: 1, ...args } });
-    await as('claude', 'session-1'); // Agent A
-    await as('codex', 'session-2'); // Agent B
+    const post = (app: string, session: string) => s.call('POST', '/api/tools/post_message', { as: app, connection: `conn-${session}`, session, args: { room: 1, text: 'Hi' } });
+    await post('claude', 'session-1'); // Agent A
+    await post('codex', 'session-2'); // Agent B
+    await as('codex', 'session-4'); // Temp 3
     const early = await as('claude', 'session-3', { as: 'Agent A' });
     assert.match(early.body.error, /^Geotalk has just started\. Ask again in \d+ seconds\.$/);
     ahead = 60_000;
     await as('claude', 'session-1');
-    for (const name of ['Agent A', 'Agent B', 'Agent Q', 'Mediator']) {
+    for (const name of ['Agent A', 'Agent B', 'Agent Q', 'Mediator', 'Temp 3']) {
       assert.deepEqual((await as('claude', 'session-3', { as: name })).body, { error: "You can't take that place." });
     }
     const refused = lines().filter((l) => l.type === 'tool.refused');
@@ -418,6 +424,7 @@ test('the log has the real reason a place was refused, and the agent does not; s
       ['Agent B', 'it belongs to another app'],
       ['Agent Q', 'nobody has that name'],
       ['Mediator', "not an app session's place"],
+      ['Temp 3', 'it belongs to another app'],
     ]);
     assert.equal(refused[1].reason, "You can't take that place.");
     await s.close();
@@ -542,10 +549,14 @@ test('your post over the route can name who it is for', async () => {
     const id = (await s.call('POST', '/api/rooms', {})).body.id;
     const post = (body: object) => s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Hi', ...body });
     const tool = (connection: string, name: string, args: unknown = {}, more = {}) => s.call('POST', `/api/tools/${name}`, { as: 'claude', connection, args, ...more });
-    for (const c of ['conn-aaaaa', 'conn-bbbbb']) await tool(c, 'read_messages', { room: 1 });
+    for (const [c, temp] of [['conn-aaaaa', 'temp-1'], ['conn-bbbbb', 'temp-2']]) {
+      await tool(c, 'read_messages', { room: 1 });
+      assert.equal((await post({ to: [temp] })).status, 404, 'nobody can write to one that only looks in');
+      assert.equal((await s.call('POST', `/api/rooms/${id}/join`, { session: c })).status, 201);
+    }
     assert.equal('to' in (await post({})).body, false, 'for everyone unless you say otherwise');
     for (const c of ['conn-aaaaa', 'conn-bbbbb']) await tool(c, 'read_messages', { room: 1 });
-    assert.deepEqual((await post({ text: 'Only B', to: ['B'] })).body.to, ['B']);
+    assert.deepEqual((await post({ text: 'Only B', to: ['B'] })).body.to, ['temp-2'], 'the log goes by the id that never changes');
     assert.equal((await tool('conn-aaaaa', 'wait_for_messages', {}, { holdMs: 20 })).body.status, 'waiting');
     assert.deepEqual((await tool('conn-bbbbb', 'wait_for_messages', {}, { holdMs: 20 })).body.messages.map((m: any) => [m.text, m.to]), [['Only B', ['Agent B']]]);
     for (const [to, status] of [[[], 400], ['B', 400], [null, 400], [['Q'], 404], [['you'], 400]] as const) assert.equal((await post({ to })).status, status, JSON.stringify(to));
