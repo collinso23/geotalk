@@ -1,9 +1,9 @@
 import { useState, type FormEvent } from 'react';
+import type { Drafts } from '../drafts.ts';
 import { membersOf, sessionDoing, sessionOf, useNow } from '../format.ts';
 import { BLOCKED_NOTE, isMember } from '../../../src/room.ts';
 import { switchChanges } from '../switchChanges.ts';
 import type { AppState, ParticipantView, RoomSnapshot } from '../types.ts';
-import type { Drafts } from '../useDrafts.ts';
 
 const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
 export const mayPost = (room: RoomSnapshot): boolean => YOU_MAY_POST.includes(room.status) && !room.blocked;

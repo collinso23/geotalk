@@ -214,6 +214,8 @@ async function everyWriteFails(steps: Step[], kinds: string[], { during, from = 
     const saved: LoggedEvent[] = structuredClone(from);
     let writes = 0;
     let b: BoardRoom;
+    /** What open pages heard last. */
+    let shown: ReturnType<BoardRoom['snapshot']> | undefined;
     const agent = new FakeAgent('A');
     agent.during = (turn, n) => during?.(b, turn, n);
     const hooks: Hooks = {
@@ -223,7 +225,9 @@ async function everyWriteFails(steps: Step[], kinds: string[], { during, from = 
           saved.push(JSON.parse(JSON.stringify({ type, at: '2026-12-25T00:00:00.000Z', ...data })));
         },
       },
-      onChange: () => {},
+      onChange: (r) => {
+        shown = r.snapshot();
+      },
       newCode: () => CODE,
       makeAgent: () => agent,
       ...(during ? { describeAgent: () => ({ tools: ['post_message', 'read_messages'] }) } : {}),
@@ -245,7 +249,7 @@ async function everyWriteFails(steps: Step[], kinds: string[], { during, from = 
       if (b.blocked && writes > failAt) assert.fail(`wrote again after the failure (${before} to ${writes})`);
     }
     await b.settled();
-    return { saved, writes, room: b, hooks };
+    return { saved, writes, room: b, hooks, shown };
   }
 
   const whole = await run(0);
@@ -253,12 +257,13 @@ async function everyWriteFails(steps: Step[], kinds: string[], { during, from = 
   for (const kind of kinds) assert.ok(written.has(kind), `the steps write ${kind}`);
   assert.equal(whole.room?.status, 'stopped', 'every step ran');
   for (let failAt = 1; failAt <= whole.writes; failAt++) {
-    const { saved, room, hooks } = await run(failAt);
+    const { saved, room, hooks, shown } = await run(failAt);
     assert.equal(saved.length, from.length + failAt - 1);
     if (!room) continue;
     assert.equal(room.blocked?.reason, 'disk full');
     assert.equal(room.approves, false);
     assert.equal(room.replying, null, 'no agent is left working');
+    assert.deepEqual([shown?.blocked?.reason, shown?.active], ['disk full', null], 'and open pages know both');
     const again = BoardRoom.restore('r', saved, hooks);
     assert.deepEqual(held(room), held(again), `after write ${failAt} failed`);
   }

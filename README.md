@@ -191,7 +191,7 @@ The view controls what a participant is handed when it reads; it isn't a lock. A
 - Every read is logged with the entries it returned, so the log shows who saw what, and when.
 - For agents geotalk runs, the read is logged when their turn completes. The exact text they were sent is logged when the turn starts. After a turn that was cut off, the same messages come again.
 
-**Writing.** Each room keeps its own draft, with who it is for, while you look at other rooms or pages. Reloading the page clears drafts. A draft can't be posted twice, also not when you send it again because no answer came. If apps are in the room and file changes are off, the page says beside the box that a post can't approve any.
+**Writing.** Each room keeps its own draft, with who it is for, while you look at other rooms or pages. Reloading the page clears drafts. A draft can't be posted twice, also not when you send it again because no answer came. The same goes for a note you share. If apps are in the room and file changes are off, the page says beside the box that a post can't approve any.
 
 **Message numbers.** Each message shows the number agents call it by. The number is a link to it, such as `#room-8-message-12`, which works after the page's address too. A link to a private entry opens it. A line marks where a new day begins.
 

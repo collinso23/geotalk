@@ -1,8 +1,8 @@
 import { Fragment, useEffect, useLayoutEffect, useRef } from 'react';
+import type { Drafts } from '../drafts.ts';
 import { labelOf } from '../format.ts';
 import { linkTo, newDay } from '../links.ts';
 import { YOU, type AppState, type Entry, type RoomSnapshot } from '../types.ts';
-import type { Drafts } from '../useDrafts.ts';
 import { BlockedNote } from './BlockedNote.tsx';
 import { DayLine, EntryItem } from './EntryItem.tsx';
 import { LiveTurn } from './LiveTurn.tsx';
@@ -103,21 +103,20 @@ export function RoomView({ room, apps, drafts, goTo, announce, onUpdate }: Props
   return (
     <div className="room" ref={root}>
       <h3 className="sr-only">Messages</h3>
-      {room.entries.length === 0 && <p className="empty">No messages yet.</p>}
-      <ol className="messages">
-        {room.entries.map((e, i) => {
-          const day = newDay(e.at, room.entries[i - 1]?.at);
-          return (
-            <Fragment key={e.seq}>
-              {day && <DayLine at={day} />}
-              <EntryItem entry={e} room={room} linked={goTo?.message === e.seq} announce={announce} onUpdate={onUpdate} />
-            </Fragment>
-          );
-        })}
-      </ol>
-
-      {/* Both start afresh with another room. One key around them: neighbours with equal keys get mixed up. */}
+      {/* All of this starts afresh with another room. One key around it: neighbours with equal keys get mixed up. */}
       <Fragment key={room.id}>
+        {room.entries.length === 0 && <p className="empty">No messages yet.</p>}
+        <ol className="messages">
+          {room.entries.map((e, i) => {
+            const day = newDay(e.at, room.entries[i - 1]?.at);
+            return (
+              <Fragment key={e.seq}>
+                {day && <DayLine at={day} />}
+                <EntryItem entry={e} room={room} linked={goTo?.message === e.seq} drafts={drafts} announce={announce} />
+              </Fragment>
+            );
+          })}
+        </ol>
         {(room.active || (room.status === 'running' && !room.blocked)) && <LiveTurn room={room} onUpdate={onUpdate} />}
         <BlockedNote room={room} onUpdate={onUpdate} />
       </Fragment>

@@ -1,6 +1,7 @@
 import { colorOf, fmtTime, labelOf, OBSERVED, quoteArg, turnFacts } from '../format.ts';
 import { privateKind } from '../../../src/room.ts';
 import { countHidden } from '../../../src/text.ts';
+import type { Drafts } from '../drafts.ts';
 import { fmtDay, linkTo } from '../links.ts';
 import { YOU, type Entry, type RoomSnapshot } from '../types.ts';
 import { ShareNote } from './ShareNote.tsx';
@@ -11,8 +12,8 @@ interface Props {
   room: RoomSnapshot;
   /** You followed a link to it. */
   linked: boolean;
+  drafts: Drafts;
   announce: (text: string) => void;
-  onUpdate: (room: RoomSnapshot) => void;
 }
 
 /** The line between two messages from different days. */
@@ -29,14 +30,14 @@ export function DayLine({ at }: { at: string }) {
  * to a line: you can read it, but it isn't part of what the room says. A link to
  * it opens it.
  */
-export function EntryItem({ entry: e, room, linked, announce, onUpdate }: Props) {
+export function EntryItem({ entry: e, room, linked, drafts, announce }: Props) {
   const isPrivate = e.visibility === 'private';
   const body = (
     <>
       {e.cut !== undefined && <p className="cut">Cut off: {e.cut}</p>}
       {e.text.trim() ? <div className="msg-text">{e.text}</div> : <p className="hint">No text.</p>}
       {e.input !== undefined && <TurnRecord entry={e} />}
-      {isPrivate && e.author !== YOU && e.text.trim() && <ShareNote room={room} entry={e} announce={announce} onUpdate={onUpdate} />}
+      {isPrivate && e.author !== YOU && e.text.trim() && <ShareNote room={room} entry={e} drafts={drafts} announce={announce} />}
     </>
   );
   return (
