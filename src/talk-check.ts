@@ -24,7 +24,7 @@ import { CODEX_BUILT_IN, CodexAgent, setting } from './codex.ts';
 import { describeAgents, loadConfig, parseCodexModels, PROJECT_ROOT } from './config.ts';
 import { openLog } from './log.ts';
 import { cleanEnv } from './program.ts';
-import type { EventLog, LoggedEvent } from './room.ts';
+import { SaveError, type EventLog, type LoggedEvent } from './room.ts';
 import { ROOM_SERVER, ROOM_TOOLS, type AppKind } from './tools.ts';
 
 const run = promisify(execFile);
@@ -524,14 +524,19 @@ export class Gate {
           this.problems[kind].set(m, wrong.join(' '));
         }
       }
-      this.log.write('talk.checked', {
-        kind,
-        version: checkedAs,
-        library: this.library,
-        passed: missing.filter((m) => passed.has(m)),
-        ...(Object.keys(problems).length > 0 ? { problems } : {}),
-        durationMs: Date.now() - started,
-      });
+      try {
+        this.log.write('talk.checked', {
+          kind,
+          version: checkedAs,
+          library: this.library,
+          passed: missing.filter((m) => passed.has(m)),
+          ...(Object.keys(problems).length > 0 ? { problems } : {}),
+          durationMs: Date.now() - started,
+        });
+      } catch (err) {
+        // The result counts all the same, for as long as geotalk runs.
+        console.warn(`  Geotalk couldn't save this result of the self-check, so it won't know it after the next start. (${err instanceof SaveError ? err.detail : String(err)})`);
+      }
       this.onChecked(kind);
     }
     const failed = models.find((m) => !passed.has(m));

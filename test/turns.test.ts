@@ -3,15 +3,16 @@
 // plays Claude Code and Codex, so there is no model and no usage.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { Piece } from '../src/agents.ts';
+import type { Agent, Piece } from '../src/agents.ts';
 import type { BoardRoom } from '../src/board.ts';
 import { ClaudeAgent } from '../src/claude.ts';
 import { CodexAgent } from '../src/codex.ts';
 import { PROJECT_ROOT } from '../src/config.ts';
+import { readLog } from '../src/log.ts';
 import { MAX_TURN_POSTS } from '../src/room.ts';
 import { ROOM_TOOLS, TURN_OVER } from '../src/tools.ts';
 import { startBoard } from './board-server.ts';
@@ -324,6 +325,42 @@ test('agents from before they had tools go on as they were: no tools, and geotal
   }
 });
 
+test('a page hears of a room before it hears what is being written there', async () => {
+  const agent: Agent = {
+    kind: 'echo',
+    send: async (_input, { onPieces }) => {
+      onPieces?.([{ kind: 'text', text: 'At once, while the room is still being made.' }]);
+      await new Promise((r) => setTimeout(r, 20));
+      onPieces?.([{ kind: 'text', text: 'And more.' }]);
+      return { text: 'Done.', argv: [], rawLines: [], stderr: '', durationMs: 1 };
+    },
+  };
+  let full = false;
+  const append = (file: string, text: string) => {
+    if (full && text.includes('"entry.posted"')) throw new Error('disk full');
+    appendFileSync(file, text);
+  };
+  const s = await startBoard(mkdtempSync(join(tmpdir(), 'geotalk-turns-')), { append, deps: () => ({ makeAgent: () => agent }) });
+  const page = await listen(s.port);
+  try {
+    const { id } = (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }], opening: 'Go.' })).body;
+    await s.board.rooms.get(id)?.settled();
+    await eventually(() => page.events.some((e) => e.type === 'room' && e.room.status === 'waiting' && e.room.entries.length === 2));
+    const types = page.events.map((e) => e.type).filter((type) => type !== 'connections');
+    assert.equal(types[0], 'room');
+    assert.equal(types.filter((type) => type === 'live').length, 1, types.join(', '));
+
+    full = true;
+    assert.equal((await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }], opening: 'Go.' })).status, 507);
+    await s.call('POST', `/api/rooms/${id}/rename`, { title: 'Later' });
+    await eventually(() => page.events.some((e) => e.type === 'room' && e.room.title === 'Later'));
+    assert.deepEqual([...new Set(page.events.filter((e) => e.type === 'room').map((e) => e.room.id))], [id], 'nothing about a room that could not be made');
+  } finally {
+    await page.stop();
+    await s.close();
+  }
+});
+
 test("without geotalk's tools there is no turn", async () => {
   const s = await start({ A: [[{ say: 'Hello.' }]] }, { toolProgram: 'not-there.ts' });
   try {
@@ -346,6 +383,10 @@ test('stopping the server ends a reply in progress, with everything it started, 
     await s.board.shutdown();
     assert.deepEqual(pids.filter(running), [], 'gone by the time geotalk ends');
     assert.match(s.log(b), /"type":"turn\.aborted"[^]*"type":"entry\.posted"[^\n]*"cut":"Geotalk was stopped\."/, 'and the log is complete');
+    const last = (file: string) => readLog(join(s.runsDir, file)).events.at(-1)!;
+    const stopped = last(join('board', 'connections.jsonl'));
+    assert.equal(stopped.type, 'server.stopped');
+    assert.ok(String(stopped.at) >= String(last(`${b.id}.jsonl`).at), 'a clean stop is noted when everything else is done');
 
     const later = await start(scripts, { runsDir: s.runsDir });
     try {

@@ -240,6 +240,12 @@ button.danger { color: var(--bad); }
 .badge.needs-you { border-color: var(--accent); background: var(--a-soft); color: var(--accent); font-weight: 600; }
 .badge.hidden-chars { border-color: var(--bad); color: var(--bad); }
 .badge.readonly { border-color: var(--muted); }
+.badge.cannot-save { border-color: var(--bad); color: var(--bad); }
+/* Above the panels, which have a fixed place of their own. */
+.board-notes { position: fixed; z-index: 30; left: 12px; right: 12px; top: 60px; max-width: 720px; margin: 0 auto; padding: 10px 14px 4px; background: var(--panel); border: 1px solid var(--warn); border-radius: 6px; box-shadow: var(--lift); }
+.board-notes p, .blocked-note p { margin: 0 0 6px; }
+.board-notes .hide { float: right; margin-left: 10px; font-size: 12px; padding: 1px 8px; }
+.blocked-note { margin: 12px 0; padding: 8px 12px; border: 1px solid var(--bad); border-radius: 6px; }
 
 .pill {
   display: inline-block;
@@ -314,6 +320,7 @@ code { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-w
 .person .who { font-weight: 700; color: var(--slot, var(--ink)); }
 .person .marker { margin-left: auto; }
 .person.removed .who { font-weight: 400; text-decoration: line-through; color: var(--muted); }
+.person.retired .who, .person.temp .who { font-weight: 400; color: var(--muted); }
 .person .error, .person .which, .person .asked { flex-basis: 100%; margin: 0; }
 .person .asked { color: var(--warn); font-size: 12px; }
 .participants .extras { margin: 10px 0 0; }
@@ -328,7 +335,8 @@ code { font: 12px ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-w
 }
 .msg { border-left-color: var(--slot, var(--muted)); }
 .msg-mediator { background: var(--m-soft); }
-.msg-private { border-style: dashed; border-left-style: solid; padding: 6px 14px; }
+.msg-private { display: flex; align-items: baseline; gap: 10px; border-style: dashed; border-left-style: solid; padding: 6px 14px; }
+.msg-private > details { flex: 1; min-width: 0; }
 .msg-private > details[open] { padding-bottom: 6px; }
 summary.msg-head { flex-wrap: nowrap; margin: 0; cursor: pointer; }
 summary.msg-head > * { flex: none; }
@@ -347,6 +355,18 @@ details[open] > summary.msg-head .start { visibility: hidden; }
 .share { margin-top: 8px; }
 .share label { display: block; margin: 0; }
 .share textarea { width: 100%; margin-top: 4px; }
+.msg-linked { outline: 2px solid var(--accent); outline-offset: 1px; }
+.msg:focus:not(:focus-visible):not(.msg-linked) { outline: none; }
+.msg .number { color: var(--muted); font-size: 12px; text-decoration: none; }
+.msg .number:hover, .msg .number:focus-visible { color: var(--accent); text-decoration: underline; }
+.day { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
+.day::before, .day::after { content: ''; flex: 1; border-top: 1px solid var(--line); }
+.stale, .changes-off { margin: 8px 0; font-size: 13px; color: var(--warn); }
+/* Shows only if it takes a while, so opening a room doesn't flicker. Over the messages, so they don't move. */
+.fetching { position: sticky; top: 0; z-index: 3; width: fit-content; height: 26px; margin: 0 auto -26px; padding: 2px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 999px; font-size: 13px; opacity: 0; animation: appear 0s 0.4s forwards; }
+@keyframes appear { to { opacity: 1; } }
+.post-to .gone { color: var(--bad); }
+.stale button, .changes-off button { font-size: 12px; padding: 1px 8px; }
 .msg-notice .msg-text { color: var(--muted); font-size: 13px; }
 .c0 { --slot: var(--a); }
 .c1 { --slot: var(--b); }

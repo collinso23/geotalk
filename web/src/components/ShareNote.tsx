@@ -1,9 +1,11 @@
 import { useId, useRef, useState, type FormEvent } from 'react';
 import { privateKind } from '../../../src/room.ts';
-import { api, errorText } from '../api.ts';
+import { api } from '../api.ts';
+import { requestFor, type Draft } from '../drafts.ts';
 import { labelOf } from '../format.ts';
 import type { Entry, RoomSnapshot } from '../types.ts';
-import { YOU_MAY_POST } from './PostBox.tsx';
+import { notSent } from '../useDrafts.ts';
+import { mayPost } from './PostBox.tsx';
 
 interface Props {
   room: RoomSnapshot;
@@ -26,9 +28,11 @@ export function ShareNote({ room, entry: e, announce, onUpdate }: Props) {
   const [part, setPart] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  /** What you tried to share and don't know to be in the room (see drafts.ts). */
+  const tried = useRef<Draft['tried']>([]);
   const button = useRef<HTMLButtonElement>(null);
   const hintId = useId();
-  const canPost = YOU_MAY_POST.includes(room.status);
+  const canPost = mayPost(room);
   const whole = !part.trim() || part.trim() === e.text.trim();
   const text = (whole ? e.text : part).trim();
   const what = `${labelOf(room, e.author)}’s ${privateKind(e)}`;
@@ -44,13 +48,16 @@ export function ShareNote({ room, entry: e, announce, onUpdate }: Props) {
     ev.preventDefault();
     if (!canPost || busy) return;
     setBusy(true);
+    const request = requestFor({ text, to: [], tried: tried.current });
+    tried.current.push({ text, to: [], request });
     try {
-      await api<Entry>(`/api/rooms/${room.id}/share`, { entry: e.seq, text });
+      await api<Entry>(`/api/rooms/${room.id}/share`, { entry: e.seq, text, request });
+      tried.current = [];
       onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}`));
       announce('Shared.');
       close();
     } catch (err) {
-      setError(errorText(err));
+      setError(notSent(err));
     } finally {
       setBusy(false);
     }
@@ -90,7 +97,7 @@ export function ShareNote({ room, entry: e, announce, onUpdate }: Props) {
             </button>
             {!canPost && (
               <span className="hint" id={hintId}>
-                {room.status === 'stopped' ? 'This room has ended.' : 'Pause the room to post.'}
+                {room.blocked ? 'This room can’t be saved now.' : room.status === 'stopped' ? 'This room has ended.' : 'Pause the room to post.'}
               </span>
             )}
           </div>

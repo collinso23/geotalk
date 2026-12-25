@@ -14,7 +14,7 @@ const ctx = (b: BoardRoom): ToolContext => ({
   isArchived: () => false,
   checkAccess: () => {},
   isConnected: () => true,
-  isGone: () => false,
+  graceLeft: () => 0,
   activity: () => ({ listening: false, idleMs: 0 }),
   onChange: () => () => {},
 });
@@ -117,6 +117,59 @@ test('notes, closing texts and thinking reach nobody but you', async () => {
   assert.equal(JSON.stringify([await tool('list_rooms'), b.summary().entryCount]), before);
 });
 
+test("the full view leaves out an agent's thinking, and the ids of sessions and posts", async () => {
+  const { b, agents } = setup({ order: ['A'], tools: true, turnLimit: 20 });
+  b.join({ who: 'claude', via: 'fake', id: 'judge', label: 'Judge', view: 'full' });
+  b.join({ who: 'codex', via: 'app', id: 'app', label: 'App', link: 'link-of-app' });
+  agents.A.extra = { thinking: ['only a thought'] };
+  b.post(YOU, 'Go', 'room', { request: 'id-of-post' });
+  await b.settled();
+  b.post('app', 'Me too', 'private', { connection: 'id-of-connection' });
+  b.post('app', 'Me too', 'room', { connection: 'id-of-connection' });
+  await b.settled();
+  const mine = JSON.stringify(b.readAs(YOU, { rereadFrom: 1 }));
+  const { entries } = b.readAs('judge', { rereadFrom: 1 });
+  assert.deepEqual(entries.map((e) => [e.author, 'input' in e]), [[YOU, false], ['A', true], ['app', false], ['A', true]], 'a closing text that was posted, with its input');
+  for (const secret of ['only a thought', 'id-of-post', 'id-of-connection']) {
+    assert.ok(mine.includes(secret), `you see "${secret}"`);
+    assert.ok(!JSON.stringify(entries).includes(secret), `the full view has no "${secret}"`);
+  }
+});
+
+test('an agent geotalk runs sees nobody who only looks in, and no place that was left', async () => {
+  const { b, agents } = setup({ order: ['A'], tools: true, anonymous: true, turnLimit: 20 });
+  const join = (link: string, more: object = {}) => b.join({ who: 'claude', via: 'app', link, ...more }).id;
+  join('s1');
+  const c = join('s2');
+  const temp = join('s3', { temp: true });
+  b.relink(c, 's1'); // Agent B's session takes Agent C's place, so B is left behind
+  assert.deepEqual(b.room.participants.map((p) => [p.label, p.retired !== undefined, p.temp]), [['Mediator', false, undefined], ['Agent A', false, undefined], ['Agent B', true, undefined], ['Agent C', false, undefined], ['Temp 1', false, true]]);
+
+  const names = (t: Turn) => use(b, t, 'read_messages', {}).participants.map((p: any) => p.name);
+  const refusal = (t: Turn, to: string) => {
+    try {
+      return use(b, t, 'post_message', { text: 'Hi', to: [to] });
+    } catch (err) {
+      return (err as Error).message;
+    }
+  };
+  const heard: unknown[] = [];
+  agents.A.during = (t, n) => {
+    if (n === 1) heard.push(names(t), refusal(t, 'Temp 1'), refusal(t, 'Nobody'), refusal(t, 'Agent B'));
+    if (n === 2) heard.push(names(t), use(b, t, 'read_messages', { from: 1 }).messages.map((m: any) => m.sender_id), use(b, t, 'post_message', { text: 'Welcome', to: ['Agent D'] }).not_listening);
+  };
+  b.post(YOU, 'Go');
+  await b.settled();
+  const there = 'In it: Mediator, Agent A, Agent C.';
+  assert.deepEqual(heard.splice(0), [['Agent C'], `Nobody called "Temp 1" is in this room. ${there}`, `Nobody called "Nobody" is in this room. ${there}`, 'Agent B is no longer in this room. Leave that name out of "to".']);
+
+  b.post(temp, 'Here I am'); // so it is Agent D now
+  await b.settled();
+  assert.deepEqual(heard, [['Agent C', 'Agent D'], ['you', 'D'], undefined], 'known by its lasting name only');
+  assert.match(agents.A.inputs[1], /Agent D · c0de\]\nHere I am$/);
+  assert.doesNotMatch(agents.A.inputs.join(), /temp/i);
+});
+
 test('reading during a turn: what is new since it began, or anything again; the marker waits for the end', async () => {
   const { b, agents } = setup({ order: ['A'], tools: true, turnLimit: 10 });
   const app = b.join({ who: 'codex', via: 'app', id: 'app', label: 'App' });
@@ -195,6 +248,12 @@ test('sharing: only what is really in a private entry, in your name, and everyon
   await b.settled();
   assert.equal(b.share(note.seq, note.text).shares?.what, "Agent A's note");
   assert.equal(b.share(end.seq, 'Closing').shares?.what, "part of Agent A's closing text");
+
+  // Sent again because no answer came: it is in the room once.
+  const once = b.share(note.seq, 'Line one.', 'again');
+  assert.equal(b.share(note.seq, 'Line one.', 'again'), once);
+  assert.throws(() => b.share(note.seq, 'Line three.', 'again'), /already posted as message/);
+  assert.throws(() => b.post(YOU, 'Line one.', 'room', { request: 'again' }), /already posted as message/, 'a post of your own is something else');
 
   // The others get the words, not the number of an entry they can't see.
   b.join({ who: 'codex', via: 'app', id: 'app', label: 'App', link: 'app-session' });

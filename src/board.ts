@@ -16,17 +16,24 @@
 
 import { randomBytes } from 'node:crypto';
 import { AbortedError, AgentError, recordOf, type Agent, type AgentKind, type AgentResume, type Piece, type Usage } from './agents.ts';
+import { APP_LABEL, isApp } from './apps.ts';
 import {
   ANONYMOUS_NOTE,
+  BLOCKED_NOTE,
+  canGoOn,
   checkText,
   checkTitle,
   firstChars,
+  isMember,
+  isVisible,
   LOG_FORMAT,
   MAX_TURN_POSTS,
   privateKind,
   REMOVED_NOTE,
+  retiredNote,
   Room,
   RoomError,
+  SaveError,
   TOOLS_NOTE,
   YOU,
   type AgentRecord,
@@ -34,6 +41,7 @@ import {
   type EventLog,
   type LoggedEvent,
   type Participant,
+  type PromotedBy,
   type ReadEntry,
   type View,
   type Visibility,
@@ -70,6 +78,8 @@ export const DEFAULT_APP_POST_LIMIT = 20;
 export const CHANGES_NOTICE = {
   on: 'File changes are now ON in this room. From here on, a Mediator post here approves the file change or command it names, and nothing more. If a post names who it is for, only they may make the change. Earlier requests don\'t count; the Mediator asks again. Right before each change, call read_messages for this room and check that this is still on. This notice needs no reply.',
   off: 'File changes are now OFF in this room. Nothing posted here approves a file change or command any more. Don\'t make any change asked for here that you haven\'t made yet. If one is under way, stop, and post what is done and what isn\'t. Otherwise this notice needs no reply.',
+  /** In a room where they were on when geotalk stopped (see startOff). */
+  restarted: 'Geotalk has restarted, and file changes start OFF in every room, so they are now OFF in this one. Nothing posted here before approves a file change or command any more. Don\'t make any change asked for here that you haven\'t made yet. If one is under way, stop, and post what is done and what isn\'t. Otherwise this notice needs no reply.',
 };
 
 /** What the room is told when you remove someone or let them back in. Quiet: it arrives with the next messages. */
@@ -78,10 +88,11 @@ export const PEOPLE_NOTICE = {
   returned: (name: string) => `The Mediator let ${name} back into this room. This notice needs no reply.`,
 };
 
-/** Extras on a post: who should answer, which connection it came through, and whose private text it shares. */
+/** Extras on a post: who should answer, which connection it came through, the sender's own id for it (see sentBefore), and whose private text it shares. */
 export interface PostOptions {
   to?: string[];
   connection?: string;
+  request?: string;
   shares?: Entry['shares'];
 }
 
@@ -106,6 +117,8 @@ export interface GuestSpec {
   view?: View;
   /** The session it belongs to (see Participant.link). */
   link?: string;
+  /** A session that only looks in (see Participant.temp). */
+  temp?: true;
 }
 
 export interface Hooks {
@@ -146,8 +159,40 @@ interface ActiveTurn {
 const HALTED: Status[] = ['paused', 'finished', 'failed'];
 /** Statuses in which you may post. */
 const YOU_MAY_POST: Status[] = ['waiting', ...HALTED];
-const SERVER_STOPPED = 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.';
 const WAITING_REASON = 'Nothing new for any agent. A post continues the room.';
+
+/** Why a room was rebuilt from its log. */
+const REBUILT = {
+  restart: { log: 'Rebuilt from this log after a server restart.', cutOff: 'The server stopped during this room; a reply in progress, if any, was lost. Resume to continue.' },
+  retry: { log: 'Rebuilt from this log after a line could not be saved.', cutOff: 'This room could not be saved for a while; a reply in progress, if any, was lost. Resume to continue.' },
+};
+
+/**
+ * A room's log, which takes nothing more after a write that failed: what is in
+ * memory then still is what was saved, and nothing can be missing in between.
+ * Only rebuilding the room from its log ends that (see takeOver).
+ */
+class GuardedLog implements EventLog {
+  failed: { at: string; reason: string } | null = null;
+  onFail: () => void = () => {};
+  private readonly inner: EventLog;
+
+  constructor(inner: EventLog) {
+    this.inner = inner;
+  }
+
+  write(type: string, data: Record<string, unknown>): void {
+    if (this.failed) throw new SaveError(BLOCKED_NOTE, this.failed.reason);
+    try {
+      this.inner.write(type, data);
+    } catch (err) {
+      const error = new SaveError(BLOCKED_NOTE, err);
+      this.failed = { at: new Date().toISOString(), reason: error.detail };
+      this.onFail();
+      throw error;
+    }
+  }
+}
 
 export class BoardRoom {
   readonly room: Room;
@@ -161,7 +206,13 @@ export class BoardRoom {
   lastSpeaker: string | null = null;
   lastError = '';
 
+  /** 2 or 3, from the first line of its log (see LOG_FORMAT). */
+  readonly format: number;
   private readonly hooks: Hooks;
+  private readonly log: GuardedLog;
+  private rebuilt = REBUILT.restart;
+  /** You used the switch, but the notice about it couldn't be saved. */
+  private owesNotice = false;
   private readonly agents = new Map<string, Agent>();
   /** Each agent's CLI session (Claude session id / Codex thread id), for resuming. */
   private readonly sessionIds: Record<string, string> = {};
@@ -182,10 +233,26 @@ export class BoardRoom {
    */
   private revision = Date.now();
 
-  private constructor(room: Room, settings: Settings, hooks: Hooks) {
+  private constructor(room: Room, settings: Settings, hooks: Hooks, log: GuardedLog, format: number) {
     this.room = room;
     this.settings = settings;
     this.hooks = hooks;
+    this.format = format;
+    this.log = log;
+    log.onFail = () => {
+      this.active?.controller.abort();
+      this.changed();
+    };
+  }
+
+  /** Set once something couldn't be saved. From then on the room takes nothing (see GuardedLog). `reason` is for you only. */
+  get blocked(): { at: string; reason: string } | null {
+    return this.log.failed;
+  }
+
+  /** Whether your posts here may approve file changes now. */
+  get approves(): boolean {
+    return this.settings.approveChanges && !this.blocked;
   }
 
   get id(): string {
@@ -215,14 +282,15 @@ export class BoardRoom {
       approveChanges: options.settings.approveChanges === true,
     };
     const title = options.title?.trim() ? checkTitle(options.title) : '';
-    hooks.log.write('room.created', {
+    const log = new GuardedLog(hooks.log);
+    log.write('room.created', {
       format: LOG_FORMAT,
       id,
       ...(title ? { title } : {}),
       settings,
       ...(options.notVisible ? { notVisible: options.notVisible } : {}),
     });
-    const b = new BoardRoom(new Room(id, hooks.log, { title, anonymous: settings.anonymous }), settings, hooks);
+    const b = new BoardRoom(new Room(id, log, { title, anonymous: settings.anonymous }), settings, hooks, log, LOG_FORMAT);
     b.room.join({ id: YOU, who: 'you', via: 'page', label: 'Mediator' });
     for (const spec of options.agents ?? []) b.addAgent(spec);
     b.statusReason = b.waitingReason();
@@ -235,14 +303,12 @@ export class BoardRoom {
   }
 
   /**
-   * Rebuilds a room from its log (current format only), so it can be read and
+   * Rebuilds a room from its log (see canGoOn), so it can be read and
    * continued after a server restart. Nothing is written until someone acts on it.
    */
-  static restore(id: string, events: LoggedEvent[], hooks: Hooks): BoardRoom {
+  static restore(id: string, events: LoggedEvent[], hooks: Hooks, why: keyof typeof REBUILT = 'restart'): BoardRoom {
+    if (!canGoOn(events)) throw new Error('Not the log of a room that this geotalk can go on with.');
     const created = events[0];
-    if (created?.type !== 'room.created' || created.format !== LOG_FORMAT) {
-      throw new Error(`Not a format-${LOG_FORMAT} room log.`);
-    }
     const settings: Settings = {
       turnLimit: Number(created.settings?.turnLimit ?? 10),
       announceLabels: created.settings?.announceLabels !== false,
@@ -252,7 +318,9 @@ export class BoardRoom {
       // Off unless you switched it on, also in rooms from before it existed.
       approveChanges: created.settings?.approveChanges === true,
     };
-    const b = new BoardRoom(new Room(id, hooks.log), settings, hooks);
+    const log = new GuardedLog(hooks.log);
+    const b = new BoardRoom(new Room(id, log), settings, hooks, log, created.format);
+    b.rebuilt = REBUILT[why];
     for (const e of events) {
       if (b.room.apply(e)) continue;
       switch (e.type) {
@@ -290,12 +358,44 @@ export class BoardRoom {
     }
     if (b.status === 'running' || b.status === 'pausing') {
       b.status = 'paused';
-      b.statusReason = SERVER_STOPPED;
+      b.statusReason = b.rebuilt.cutOff;
     } else if (!b.statusReason) {
       b.statusReason = b.waitingReason();
     }
     b.room.restored = true;
     return b;
+  }
+
+  /**
+   * After a restart, file changes start off: nothing asked for before it counts
+   * any more, however geotalk stopped and whatever could still be saved. They
+   * are off at once, also if saving that fails.
+   */
+  startOff(): void {
+    if (this.status === 'stopped') this.settings.approveChanges = false; // nobody can post there
+    else if (this.settings.approveChanges) this.switchOff(CHANGES_NOTICE.restarted, { why: 'restart' });
+  }
+
+  /**
+   * This room was rebuilt from the log of `old`, which couldn't be saved. Its
+   * first line shows whether saving works again. If you switched file changes
+   * off meanwhile, that is saved next. Throws if it can't be: then keep `old`.
+   */
+  takeOver(old: BoardRoom): void {
+    if (this.room.entries.length < old.room.entries.length) {
+      throw new SaveError("The saved log lacks messages this room had, so geotalk doesn't go on with it.", `The log has ${this.room.entries.length} messages; the room had ${old.room.entries.length}.`);
+    }
+    this.number = old.number;
+    this.noteReopen();
+    if (this.settings.approveChanges && !old.settings.approveChanges) this.setApproveChanges(false);
+    else if (old.owesNotice) this.notice(this.settings.approveChanges ? CHANGES_NOTICE.on : CHANGES_NOTICE.off);
+    if (this.blocked) throw new SaveError(BLOCKED_NOTE, this.blocked.reason);
+  }
+
+  /** Ends whatever runs here, for a room that is given up. Writes nothing more. */
+  giveUp(reason: string): void {
+    this.log.failed ??= { at: new Date().toISOString(), reason };
+    this.active?.controller.abort();
   }
 
   // ---- participants ---------------------------------------------------------
@@ -319,11 +419,29 @@ export class BoardRoom {
       if (this.settings.anonymous && spec.view === 'full') {
         throw new RoomError('invalid', 'This room is anonymous, and the full view shows models and commands. Choose the conversation view.');
       }
-      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view, link: spec.link });
+      p = this.room.join({ id: spec.id, label: spec.label, who: spec.who, via: spec.via, parent: spec.parent, view: spec.view, link: spec.link, temp: spec.temp });
     }
     this.changed();
     if (p.agent) this.wake(`${p.label} joined.`);
     return p;
+  }
+
+  /** The name an app's session gets here: the next letter in an anonymous room, otherwise "Claude app", "Claude app 2" and so on. */
+  appLabel(who: Who): string | undefined {
+    if (this.settings.anonymous || !isApp(who)) return undefined;
+    let label = APP_LABEL[who];
+    for (let n = 2; this.room.named(label); n++) label = `${APP_LABEL[who]} ${n}`;
+    return label;
+  }
+
+  /** Gives a session that only looked in its lasting name (see Room.promote). */
+  promote(id: string, by: PromotedBy, connection?: string): void {
+    const p = this.room.require(id);
+    if (!p.temp) return;
+    if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    this.noteReopen();
+    this.room.promote(p.id, by, { label: this.appLabel(p.who), connection });
+    this.changed();
   }
 
   /** A name typed by hand could say which app or model someone is. */
@@ -353,11 +471,12 @@ export class BoardRoom {
     const p = this.room.require(id);
     if (p.id === YOU) throw new RoomError('invalid', "You can't remove yourself.");
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
+    if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
     if (p.removed) return;
     this.noteReopen();
     this.room.remove(p.id);
     this.asked.delete(p.id);
-    this.notice(PEOPLE_NOTICE.removed(p.label), []);
+    if (!p.temp) this.notice(PEOPLE_NOTICE.removed(p.label), []); // the others never saw a temp
     if (this.active?.participant === p.id) this.active.controller.abort(`You removed ${p.label}.`);
     this.changed();
   }
@@ -369,7 +488,7 @@ export class BoardRoom {
     if (!p.removed) return;
     this.noteReopen();
     this.room.letBack(p.id);
-    this.notice(PEOPLE_NOTICE.returned(p.label), []);
+    if (!p.temp) this.notice(PEOPLE_NOTICE.returned(p.label), []);
     this.changed();
     if (p.agent) this.wake(`${p.label} is back.`);
   }
@@ -385,9 +504,9 @@ export class BoardRoom {
   }
 
   /** Gives a place back to its session (see Room.relink). */
-  relink(id: string, link: string): void {
+  relink(id: string, link: string, connection?: string): void {
     this.noteReopen();
-    this.room.relink(id, link);
+    this.room.relink(id, link, connection);
     this.asked.delete(id);
     this.changed();
   }
@@ -407,8 +526,11 @@ export class BoardRoom {
    */
   post(author: string, text: unknown, visibility: Visibility = 'room', options: PostOptions = {}): Entry {
     const p = this.room.require(author);
+    const sent = this.sentBefore(p, text, visibility, options);
+    if (sent) return sent; // before anything that could refuse it now: it is in the room
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which posts its replies at its turns.`);
     if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
+    if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
     if (author === YOU && !YOU_MAY_POST.includes(this.status)) {
       throw new RoomError('conflict', this.status === 'pausing' ? 'Wait for the pause to take effect, then post.' : 'Pause the room before posting.');
@@ -419,19 +541,30 @@ export class BoardRoom {
       throw new RoomError('conflict', this.appLimitReason());
     }
     this.noteReopen();
-    const { connection, shares } = options;
-    const extra = { ...(to ? { to } : {}), ...(connection ? { connection } : {}), ...(shares ? { shares } : {}) };
-    const entry = this.room.post(author, body, { visibility, observed: 'post', extra });
+    if (p.temp) this.promote(p.id, 'post', options.connection); // only now: a refused post uses up no name
+    const { connection, request, shares } = options;
+    const extra = { ...(to ? { to } : {}), ...(connection ? { connection } : {}), ...(request ? { request } : {}), ...(shares ? { shares } : {}) };
+    const entry = this.room.post(p.id, body, { visibility, observed: 'post', extra });
     this.changed();
     if (entry.visibility === 'room') this.wake(`New post from ${p.label}.`);
     return entry;
+  }
+
+  /** The post this author already made with this request id, when the answer to it got lost. The same id for anything else is a mistake. */
+  private sentBefore(p: Participant, text: unknown, visibility: Visibility, { to, request, shares }: PostOptions): Entry | undefined {
+    if (request === undefined) return undefined;
+    const sent = this.room.entries.find((e) => e.author === p.id && e.request === request);
+    if (!sent) return undefined;
+    const ids = (list: unknown) => JSON.stringify([...new Set((Array.isArray(list) ? list : []).map((id) => this.room.participant(id)?.id ?? String(id)))].sort());
+    if (typeof text === 'string' && text.trim() === sent.text && visibility === sent.visibility && ids(to) === ids(sent.to) && shares?.seq === sent.shares?.seq) return sent;
+    throw new RoomError('conflict', `This was already posted as message ${sent.seq}, with other text or for other people. Change the text to post again.`);
   }
 
   /**
    * Posts part of someone's private entry, or all of it, in your name. The text
    * has to be in there word for word, so the room reads what its author wrote.
    */
-  share(seq: unknown, text: unknown): Entry {
+  share(seq: unknown, text: unknown, request?: string): Entry {
     const from = this.room.entries.find((e) => e.seq === seq);
     if (!from || from.visibility !== 'private' || from.author === YOU) throw new RoomError('missing', `There is no private note number ${String(seq)} in this room.`);
     const lines = (t: string) => t.replace(/\r\n?/g, '\n').trim(); // a page's text field has only \n
@@ -439,7 +572,7 @@ export class BoardRoom {
     const whole = lines(from.text);
     if (!whole.includes(part)) throw new RoomError('invalid', "That text isn't in the note. Choose a part exactly as it is written there.");
     const what = `${this.room.labelOf(from.author)}'s ${privateKind(from)}`;
-    return this.post(YOU, part, 'room', { shares: { seq: from.seq, what: part === whole ? what : `part of ${what}` } });
+    return this.post(YOU, part, 'room', { request, shares: { seq: from.seq, what: part === whole ? what : `part of ${what}` } });
   }
 
   // ---- what an agent geotalk runs does in its own turn ----------------------------
@@ -474,8 +607,8 @@ export class BoardRoom {
     }
     const body = checkText(text);
     const to = this.checkTo(now.participant, toIds, visibility);
-    if (visibility === 'room') now.posts += 1;
     const entry = this.room.post(now.participant, body, { visibility, observed: 'stream', extra: { ...(to ? { to } : {}), turn: now.turn } });
+    if (visibility === 'room') now.posts += 1;
     this.changed();
     return entry;
   }
@@ -498,10 +631,19 @@ export class BoardRoom {
     if (to === undefined) return undefined;
     if (!Array.isArray(to) || to.length === 0) throw new RoomError('invalid', '"to" must be a list of participants.');
     if (visibility === 'private') throw new RoomError('invalid', "A private entry can't be addressed to anyone: nobody else in the room sees it.");
-    const ids = [...new Set(to.map((id) => this.room.require(id).id))];
-    const gone = ids.map((id) => this.room.require(id)).find((p) => p.removed);
-    if (gone) throw new RoomError('conflict', `The Mediator removed ${gone.label} from this room. Leave that name out of "to".`);
-    if (ids.includes(author)) throw new RoomError('invalid', "A post can't be addressed to its own author.");
+    const ids = [
+      ...new Set(
+        to.map((id) => {
+          const p = this.room.require(id);
+          // The same words as for someone who isn't there.
+          if (p.temp) throw new RoomError('missing', `No participant "${String(id)}" in this room.`);
+          return p.id;
+        }),
+      ),
+    ];
+    const gone = ids.map((id) => this.room.require(id)).find((p) => !isMember(p));
+    if (gone) throw new RoomError('conflict', `${gone.removed ? `The Mediator removed ${gone.label} from this room.` : retiredNote(gone.label)} Leave that name out of "to".`);
+    if (ids.includes(this.room.require(author).id)) throw new RoomError('invalid', "A post can't be addressed to its own author.");
     return ids;
   }
 
@@ -526,33 +668,58 @@ export class BoardRoom {
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
     if (limit === this.settings.appPostLimit) return;
     this.noteReopen();
-    this.hooks.log.write('settings.changed', { appPostLimit: { from: this.settings.appPostLimit, to: limit } });
+    this.log.write('settings.changed', { appPostLimit: { from: this.settings.appPostLimit, to: limit } });
     this.settings.appPostLimit = limit;
     this.changed();
   }
 
-  /** Switches whether your posts here may approve file changes, and tells the room's sessions with a notice. */
+  /**
+   * Switches whether your posts here may approve file changes, and tells the
+   * room's sessions with a notice. On counts only once it is saved. Off counts
+   * at once, also in a room that can't be saved: it is the safe side.
+   */
   setApproveChanges(on: unknown): void {
     if (typeof on !== 'boolean') throw new RoomError('invalid', '"on" must be true or false.');
     if (this.status === 'stopped') throw new RoomError('conflict', 'This room is stopped.');
     if (on === this.settings.approveChanges) return;
+    if (!on) return this.switchOff(CHANGES_NOTICE.off);
     this.noteReopen();
-    this.hooks.log.write('settings.changed', { approveChanges: { from: this.settings.approveChanges, to: on } });
-    this.settings.approveChanges = on;
-    this.notice(on ? CHANGES_NOTICE.on : CHANGES_NOTICE.off);
+    this.log.write('settings.changed', { approveChanges: { from: false, to: true } });
+    this.settings.approveChanges = true;
+    this.tellSwitched(CHANGES_NOTICE.on);
     this.changed();
   }
 
+  private switchOff(notice: string, note: Record<string, unknown> = {}): void {
+    this.settings.approveChanges = false;
+    try {
+      this.noteReopen();
+      this.log.write('settings.changed', { approveChanges: { from: true, to: false }, ...note });
+      this.tellSwitched(notice);
+    } catch (err) {
+      if (!(err instanceof SaveError)) throw err; // the room is blocked now, which the page shows
+    }
+    this.changed();
+  }
+
+  private tellSwitched(text: string): void {
+    this.owesNotice = true;
+    this.notice(text);
+    this.owesNotice = false;
+  }
+
   /**
-   * A read through the routes or the board tools: what's new to `reader`, in its
+   * A read through the routes or the board tools: what's new to `as`, in its
    * view (see Room.asRead). With `rereadFrom`, everything it may see from that
    * number on, its own posts included. `maxChars` returns the first part only;
    * `remaining` says how many entries are left.
    */
-  readAs(reader: string, options: { rereadFrom?: number; maxChars?: number; connection?: string } = {}): { entries: ReadEntry[]; from: number; to: number; remaining: number } {
-    const p = this.room.require(reader);
+  readAs(as: string, options: { rereadFrom?: number; maxChars?: number; connection?: string } = {}): { entries: ReadEntry[]; from: number; to: number; remaining: number } {
+    const p = this.room.require(as);
+    const reader = p.id; // markers go by this one, also when asked for by the id others see
     if (p.agent) throw new RoomError('conflict', `${p.label} is run by geotalk, which reads for it at its turns.`);
     if (p.removed) throw new RoomError('conflict', REMOVED_NOTE);
+    if (p.retired) throw new RoomError('conflict', retiredNote(p.label));
     this.noteReopen();
     const from = this.room.readUpTo[reader] ?? 0;
     const { maxChars, connection } = options;
@@ -626,10 +793,10 @@ export class BoardRoom {
     now.controller.abort('You stopped this reply.');
   }
 
-  /** Geotalk is stopping: cuts off a reply in progress. The room can go on after the next start. */
+  /** The server is stopping: cuts off a reply in progress, and leaves the room paused so it can resume after a restart. */
   suspend(): void {
     if (this.status !== 'running' && this.status !== 'pausing') return;
-    this.setStatus('paused', SERVER_STOPPED);
+    this.setStatus('paused', REBUILT.restart.cutOff);
     this.active?.controller.abort('Geotalk was stopped.');
   }
 
@@ -639,7 +806,7 @@ export class BoardRoom {
     if (limit < this.turnsUsed) throw new RoomError('invalid', `The limit can't be below the ${this.turnsUsed} turns already used.`);
     if (limit === this.settings.turnLimit) return;
     this.noteReopen();
-    this.hooks.log.write('settings.changed', { turnLimit: { from: this.settings.turnLimit, to: limit }, ...note });
+    this.log.write('settings.changed', { turnLimit: { from: this.settings.turnLimit, to: limit }, ...note });
     this.settings.turnLimit = limit;
     this.changed();
   }
@@ -667,10 +834,11 @@ export class BoardRoom {
       number: this.number,
       readOnly: false as const,
       revision: this.revision,
-      format: LOG_FORMAT,
+      format: this.format,
       title: this.room.title || 'Untitled room',
       createdAt: this.room.createdAt,
       restored: this.restored,
+      blocked: this.blocked,
       settings: this.settings,
       status: this.status,
       statusReason: this.statusReason,
@@ -709,11 +877,12 @@ export class BoardRoom {
       id: this.id,
       number: this.number,
       readOnly: false as const,
-      format: LOG_FORMAT,
+      format: this.format,
       title: this.room.title || 'Untitled room',
       createdAt: this.room.createdAt,
       restored: this.restored,
-      participantCount: this.room.participants.filter((p) => !p.removed).length,
+      blocked: this.blocked !== null,
+      participantCount: this.room.participants.filter(isVisible).length,
       agentCount: this.agentIds().length,
       entryCount: this.room.entries.filter((e) => e.visibility === 'room').length,
       lastAt: last?.at ?? null,
@@ -743,26 +912,35 @@ export class BoardRoom {
     return null;
   }
 
-  /** A waiting room starts again when some agent has something new. */
+  /** A waiting room starts again when some agent has something new. What woke it is saved, so a failure here doesn't undo that. */
   private wake(reason: string): void {
     if (this.status !== 'waiting' || !this.pickNext()) return;
-    if (this.turnsUsed >= this.settings.turnLimit) {
-      this.setStatus('finished', `Turn limit reached (${this.turnsUsed} of ${this.settings.turnLimit}). Raise the limit and resume to continue.`);
-      return;
+    try {
+      if (this.turnsUsed >= this.settings.turnLimit) {
+        this.setStatus('finished', `Turn limit reached (${this.turnsUsed} of ${this.settings.turnLimit}). Raise the limit and resume to continue.`);
+        return;
+      }
+      this.setStatus('running', reason);
+    } catch (err) {
+      if (err instanceof SaveError) return; // the room is blocked now, which the page shows
+      throw err;
     }
-    this.setStatus('running', reason);
     this.kick();
   }
 
   private kick(): void {
     if (this.loopRunning) return;
-    this.loopRunning = this.loop().finally(() => {
-      this.loopRunning = null;
-    });
+    this.loopRunning = this.loop()
+      .catch((err) => {
+        if (!(err instanceof SaveError)) throw err; // the room is blocked now, which ends its turns
+      })
+      .finally(() => {
+        this.loopRunning = null;
+      });
   }
 
   private async loop(): Promise<void> {
-    while (this.status === 'running') {
+    while (this.status === 'running' && !this.blocked) {
       if (this.turnsUsed >= this.settings.turnLimit) {
         this.setStatus('finished', `Turn limit reached (${this.turnsUsed} of ${this.settings.turnLimit}).`);
         break;
@@ -774,7 +952,7 @@ export class BoardRoom {
       }
       await this.takeTurn(next);
     }
-    if (this.status === 'pausing') this.setStatus('paused', 'Paused by mediator.');
+    if (this.status === 'pausing' && !this.blocked) this.setStatus('paused', 'Paused by mediator.');
   }
 
   /** Notes that an agent starts a turn. It counts as unfinished until it completes; the first of several tries says since when. */
@@ -787,12 +965,12 @@ export class BoardRoom {
     const upTo = this.room.entries.length;
     const input = this.buildInput(id, upTo);
     const turn = this.turnsUsed + 1;
+    this.log.write('turn.started', { participant: id, turn, input });
     const now: ActiveTurn = {
       participant: id, turn, input, startedAt: new Date().toISOString(), pieces: [],
       key: randomBytes(24).toString('hex'), posts: 0, usedTools: false, seen: upTo, controller: new AbortController(),
     };
     this.active = now;
-    this.hooks.log.write('turn.started', { participant: id, turn, input });
     this.beginTurn(id);
     this.changed();
 
@@ -811,7 +989,7 @@ export class BoardRoom {
         },
         ...(p.agent?.tools ? { key: now.key } : {}),
       });
-      this.hooks.log.write('turn.completed', {
+      this.log.write('turn.completed', {
         participant: id,
         turn,
         text: r.text,
@@ -842,11 +1020,15 @@ export class BoardRoom {
       this.changed();
     } catch (err) {
       this.active = null;
+      if (this.blocked) {
+        this.changed(); // the reply is lost; the room can't note that either
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       const detail = err instanceof AgentError || err instanceof AbortedError ? err.detail : undefined;
       // After a stop, anything but AbortedError is something you have to know, e.g. that the program is still there.
       const cut = signal.aborted ? [signal.reason, ...(err instanceof AbortedError ? [] : [message])].join(' ') : message;
-      this.hooks.log.write(signal.aborted ? 'turn.aborted' : 'turn.failed', { participant: id, turn, ...(signal.aborted ? { reason: cut } : { error: message }), ...detail });
+      this.log.write(signal.aborted ? 'turn.aborted' : 'turn.failed', { participant: id, turn, ...(signal.aborted ? { reason: cut } : { error: message }), ...detail });
       const { text, thinking, calls } = recordOf(now.pieces);
       this.room.post(id, text, {
         visibility: 'private',
@@ -928,18 +1110,17 @@ export class BoardRoom {
   // ---- helpers --------------------------------------------------------------
 
   private setStatus(status: Status, reason: string): void {
-    const from = this.status;
+    this.log.write('status', { from: this.status, to: status, reason });
     this.status = status;
     this.statusReason = reason;
-    this.hooks.log.write('status', { from, to: status, reason });
     this.changed();
   }
 
   /** The first change to a restored room is marked in its log. */
   private noteReopen(): void {
     if (!this.room.restored || this.reopenNoted) return;
+    this.log.write('room.reopened', { reason: this.rebuilt.log });
     this.reopenNoted = true;
-    this.hooks.log.write('room.reopened', { reason: 'Rebuilt from this log after a server restart.' });
   }
 
   private changed(): void {

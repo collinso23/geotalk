@@ -1,4 +1,4 @@
-import { fmtWhen, sessionOf } from '../format.ts';
+import { fmtWhen, membersOf, sessionOf } from '../format.ts';
 import type { AppState, Boot, RoomSnapshot } from '../types.ts';
 import { AppLimit } from './AppLimit.tsx';
 import { ChangesSwitch } from './ChangesSwitch.tsx';
@@ -18,7 +18,7 @@ interface Props {
 export function RoomOptions({ room, boot, apps, announce, onUpdate }: Props) {
   const hasAgents = room.participants.some((p) => p.agent);
   const hasApps = room.participants.some((p) => p.via === 'app');
-  const listening = room.participants.filter((p) => p.via === 'app' && !p.removed && sessionOf(apps, p)?.listening).length;
+  const listening = membersOf(room).filter((p) => p.via === 'app' && sessionOf(apps, p)?.listening).length;
 
   return (
     <div className="controls">

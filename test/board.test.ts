@@ -190,7 +190,7 @@ test('the log records the room in order, including each agent read', async () =>
     'entry.posted',
     'status',
   ]);
-  assert.equal(events[0].data.format, 2);
+  assert.equal(events[0].data.format, 3);
   assert.match(String(events.find((e) => e.type === 'turn.started')?.data.input), /\[Mediator · c0de\]\nOpening/);
   assert.deepEqual(events.find((e) => e.type === 'read')?.data, { participant: 'A', from: 0, to: 1, seqs: [1], by: 'turn', turn: 1 });
   const reply = events.findLast((e) => e.type === 'entry.posted')?.data.entry;

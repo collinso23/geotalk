@@ -1,11 +1,15 @@
 import { useState, type FormEvent } from 'react';
-import { api, errorText } from '../api.ts';
-import { sessionDoing, sessionOf, useNow } from '../format.ts';
-import type { AppState, Entry, ParticipantView, RoomSnapshot } from '../types.ts';
+import { membersOf, sessionDoing, sessionOf, useNow } from '../format.ts';
+import { BLOCKED_NOTE, isMember } from '../../../src/room.ts';
+import { switchChanges } from '../switchChanges.ts';
+import type { AppState, ParticipantView, RoomSnapshot } from '../types.ts';
+import type { Drafts } from '../useDrafts.ts';
 
-export const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
+const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
+export const mayPost = (room: RoomSnapshot): boolean => YOU_MAY_POST.includes(room.status) && !room.blocked;
 
 function hint(room: RoomSnapshot, picked: ParticipantView[]): string {
+  if (room.blocked) return 'This room can’t be saved now. You can write; send it once Try again has worked.';
   const hasAgents = room.participants.some((p) => p.agent);
   const next = room.next?.label ?? 'the next agent';
   if (picked.length > 0 && YOU_MAY_POST.includes(room.status)) {
@@ -29,34 +33,28 @@ function hint(room: RoomSnapshot, picked: ParticipantView[]): string {
   }
 }
 
-/** You post as the Mediator. Ctrl+Enter sends. You can draft while agents reply; sending waits until you may post. */
-export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: AppState[]; onUpdate: (room: RoomSnapshot) => void }) {
-  const [text, setText] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  /** Who the post is for; nobody means everyone. Kept with its room, because the same ids exist in others. */
-  const [pick, setPick] = useState<{ room: string; ids: string[] }>({ room: room.id, ids: [] });
-  const now = useNow();
-  const others = room.participants.filter((p) => p.id !== 'you' && !p.removed);
-  const picked = pick.room === room.id ? others.filter((p) => pick.ids.includes(p.id)) : [];
-  const choose = (ids: string[]) => setPick({ room: room.id, ids });
-  const canPost = YOU_MAY_POST.includes(room.status);
+interface Props {
+  room: RoomSnapshot;
+  apps: AppState[];
+  drafts: Drafts;
+  announce: (text: string) => void;
+  onUpdate: (room: RoomSnapshot) => void;
+}
 
-  async function submit(e?: FormEvent) {
+/** You post as the Mediator. Ctrl+Enter sends. You can draft while agents reply; sending waits until you may post. */
+export function PostBox({ room, apps, drafts, announce, onUpdate }: Props) {
+  const draft = drafts.of(room.id);
+  const now = useNow();
+  const others = membersOf(room).filter((p) => p.id !== 'you');
+  // Also who has left since you ticked them: the post stays for them alone, and geotalk refuses it, until you untick them.
+  const gone = room.participants.filter((p) => draft.to.includes(p.id) && !others.includes(p));
+  const picked = [...others.filter((p) => draft.to.includes(p.id)), ...gone];
+  const choose = (to: string[]) => drafts.change(room.id, { to });
+  const canPost = mayPost(room);
+
+  function submit(e?: FormEvent) {
     e?.preventDefault();
-    if (!text.trim() || !canPost) return;
-    setBusy(true);
-    try {
-      await api<Entry>(`/api/rooms/${room.id}/post`, { as: 'you', text, to: picked.length > 0 ? picked.map((p) => p.id) : undefined });
-      setText('');
-      choose([]); // back to everyone, so nobody is left out by accident
-      setError('');
-      onUpdate(await api<RoomSnapshot>(`/api/rooms/${room.id}`));
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy(false);
-    }
+    if (canPost) void drafts.send(room.id);
   }
 
   return (
@@ -67,10 +65,10 @@ export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: Ap
       <textarea
         id="post-text"
         rows={3}
-        value={text}
+        value={draft.text}
         aria-describedby="post-hint"
-        placeholder={canPost ? 'Write as the Mediator. Ctrl+Enter sends.' : 'You can write now; pause the room to send.'}
-        onChange={(e) => setText(e.target.value)}
+        placeholder={canPost ? 'Write as the Mediator. Ctrl+Enter sends.' : room.blocked ? 'You can write now, and send once the room can be saved.' : 'You can write now; pause the room to send.'}
+        onChange={(e) => drafts.change(room.id, { text: e.target.value })}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
@@ -78,14 +76,14 @@ export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: Ap
           }
         }}
       />
-      {others.length > 0 && room.status !== 'stopped' && (
+      {others.length + gone.length > 0 && room.status !== 'stopped' && (
         <fieldset className="post-to">
           <legend>For</legend>
           <label className="check">
-            <input type="checkbox" checked={picked.length === 0} onChange={() => choose([])} />
+            <input type="checkbox" checked={draft.to.length === 0} onChange={() => choose([])} />
             <span>Everyone</span>
           </label>
-          {others.map((p) => (
+          {[...others, ...gone].map((p) => (
             <label key={p.id} className="check">
               <input
                 type="checkbox"
@@ -94,25 +92,50 @@ export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: Ap
               />
               <span>
                 {p.label}
-                {p.via === 'app' && <span className="hint"> ({sessionDoing(sessionOf(apps, p), now)})</span>}
+                {gone.includes(p) ? (
+                  <span className="gone"> (no longer in this room)</span>
+                ) : (
+                  p.via === 'app' && <span className="hint"> ({sessionDoing(sessionOf(apps, p), now)})</span>
+                )}
               </span>
             </label>
           ))}
         </fieldset>
       )}
+      <ChangesOff room={room} announce={announce} onUpdate={onUpdate} />
       <div className="interject-row">
         <span id="post-hint" className="hint">
-          {hint(room, picked)}
+          {gone.length > 0 ? `${gone.map((p) => p.label).join(', ')} left this room after you chose who this is for. Untick ${gone.length === 1 ? 'that name' : 'those names'} to post it.` : hint(room, picked)}
         </span>
-        <button type="submit" className="primary" aria-disabled={!canPost || busy}>
-          Post as Mediator
+        <button type="submit" className="primary" aria-disabled={!canPost || draft.sending}>
+          {draft.sending ? 'Posting…' : 'Post as Mediator'}
         </button>
       </div>
-      {error && (
+      {draft.error && draft.error !== BLOCKED_NOTE && ( // the room says that itself, just above
         <p className="error" role="alert">
-          {error}
+          {draft.error}
         </p>
       )}
     </form>
+  );
+}
+
+/** In a room with app sessions: a post that asks for a change does nothing while the switch is off, and you should see that here. */
+function ChangesOff({ room, announce, onUpdate }: Pick<Props, 'room' | 'announce' | 'onUpdate'>) {
+  const [error, setError] = useState('');
+  const hasApps = room.participants.some((p) => p.via === 'app' && isMember(p));
+  if (!hasApps || room.settings.approveChanges || room.status === 'stopped' || room.blocked) return null;
+  return (
+    <p className="changes-off">
+      File changes are off, so this post can’t approve any.{' '}
+      <button type="button" onClick={async () => setError(await switchChanges(room, true, announce, onUpdate))}>
+        Turn on<span className="sr-only"> file changes in this room</span>
+      </button>
+      {error && (
+        <span className="error" role="alert">
+          {error}
+        </span>
+      )}
+    </p>
   );
 }

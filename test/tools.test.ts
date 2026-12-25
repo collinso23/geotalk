@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BoardRoom, CHANGES_NOTICE, PEOPLE_NOTICE, type AgentSpec, type Hooks } from '../src/board.ts';
-import { RoomError, YOU, type LoggedEvent } from '../src/room.ts';
-import { checkArgs, doing as doingNow, INSTRUCTIONS, joined, QUIET_MS, READ_CHARS, ROOM_TOOLS, runRoomTool, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
+import { publicId, RoomError, YOU, type LoggedEvent } from '../src/room.ts';
+import { addSession, checkArgs, doing as doingNow, INSTRUCTIONS, QUIET_MS, READ_CHARS, ROOM_TOOLS, runRoomTool, runTool, SHUTDOWN, TOOLS, type Activity, type AppKind, type ToolCall, type ToolContext } from '../src/tools.ts';
 import { CODE, FakeAgent, msgs, until } from './helpers.ts';
 
 /** A small board: rooms, change notices and switches, like the server's. */
@@ -35,7 +35,7 @@ function board() {
       if (off.has(app)) throw new RoomError('conflict', 'switched off');
     },
     isConnected: (_app, link) => link !== undefined && online.has(link),
-    isGone: (_app, link) => settled.yes && !(link !== undefined && online.has(link)),
+    graceLeft: () => (settled.yes ? 0 : 41_200),
     activity: (_app, link) => doing[link ?? ''] ?? { listening: false, idleMs: 0 },
     onChange: (fn) => {
       listeners.add(fn);
@@ -53,12 +53,17 @@ function board() {
     online.add(link);
     return runTool({ name, app, args, link, connection: 'conn-0000', ...more }, ctx);
   };
+  /** A session that is in a room for good, as when you add it on the page, and has read what is there. Reading alone only looks in. */
+  const enter = (app: AppKind, id: string, more: Partial<ToolCall> = {}): Promise<any> => {
+    addSession(rooms.find((r) => r.id === id)!, { app, link: more.link ?? `${app}-session` });
+    return call(app, 'read_messages', { room: id }, more);
+  };
   const switchApp = (app: AppKind, on: boolean) => {
     if (on) off.delete(app);
     else off.add(app);
     changed();
   };
-  return { rooms, room, call, ctx, agents, logs, hooks, listeners, switchApp, online, settled, doing };
+  return { rooms, room, call, enter, ctx, agents, logs, hooks, listeners, switchApp, online, settled, doing };
 }
 
 const texts = (r: any) => r.messages.map((m: any) => m.text);
@@ -96,7 +101,7 @@ test('wrong input is refused, not converted', () => {
   assert.deepEqual(checkArgs(tool('list_rooms'), undefined), {});
 });
 
-test('listing rooms joins nothing; the first read or post joins', async () => {
+test('listing rooms joins nothing; the first read only looks in, and a post joins', async () => {
   const { room, call } = board();
   const b = room('r1');
   b.post(YOU, 'Hello');
@@ -107,12 +112,14 @@ test('listing rooms joins nothing; the first read or post joins', async () => {
 
   const read = await call('codex', 'read_messages', { room: 'r1' });
   assert.deepEqual(texts(read), ['Hello']);
-  assert.deepEqual([read.you_are, read.messages[0].sender, read.messages[0].sender_id, read.messages[0].number], ['Codex app', 'Mediator', 'you', 1]);
-  assert.deepEqual(b.room.participants.map((p) => [p.id, p.via, p.who]), [['you', 'page', 'you'], ['codex-app', 'app', 'codex']]);
+  assert.deepEqual([read.you_are, read.messages[0].sender, read.messages[0].sender_id, read.messages[0].number], ['Temp 1', 'Mediator', 'you', 1]);
+  assert.deepEqual(b.room.participants.map((p) => [p.id, p.via, p.who]), [['you', 'page', 'you'], ['temp-1', 'app', 'codex']]);
   assert.deepEqual(texts(await call('codex', 'read_messages', { room: 'r1' })), []);
 
   const posted = await call('claude', 'post_message', { room: 'r1', text: 'Hi all' });
   assert.deepEqual([posted.posted, posted.you_are, posted.new_messages], [2, 'Claude app', 1]);
+  assert.deepEqual((await call('codex', 'list_rooms')).rooms[0], { room: 'r1', title: 'Room r1', joined: false, looking_in_as: 'Temp 1', new_messages: 1 });
+  await call('codex', 'post_message', { room: 'r1', text: 'Me too' });
   const again = await call('codex', 'list_rooms');
   assert.deepEqual([again.rooms[0].joined, again.rooms[0].you_are, again.rooms[0].new_messages], [true, 'Codex app', 1]);
   assert.equal(b.room.entries[1].observed, 'post');
@@ -186,16 +193,16 @@ test('reading again from a number includes your own posts and never moves the ma
   await call('codex', 'read_messages', { room: 'r1' });
   b.post(YOU, 'three');
   assert.deepEqual(texts(await call('codex', 'read_messages', { room: 'r1', from: 2 })), ['two', 'three']);
-  assert.equal(b.room.readUpTo['codex-app'], 3, 'nothing was skipped, so it counts as read');
+  assert.equal(b.room.readUpTo[b.room.require('codex-app').id], 3, 'nothing was skipped, so it counts as read');
   assert.deepEqual(texts(await call('codex', 'read_messages', { room: 'r1', from: 1 })), ['one', 'two', 'three']);
-  assert.equal(b.room.readUpTo['codex-app'], 3);
+  assert.equal(b.room.readUpTo[b.room.require('codex-app').id], 3);
   for (const t of ['four', 'five', 'six']) b.post(YOU, t);
   assert.deepEqual(texts(await call('codex', 'read_messages', { room: 'r1', from: 6 })), ['six']);
-  assert.equal(b.room.readUpTo['codex-app'], 3, 'four and five were skipped, so they stay unread');
+  assert.equal(b.room.readUpTo[b.room.require('codex-app').id], 3, 'four and five were skipped, so they stay unread');
   assert.deepEqual(texts(await call('codex', 'read_messages', { room: 'r1' })), ['four', 'five', 'six']);
   assert.equal(logs.r1.find((e) => e.type === 'entry.posted' && e.entry.text === 'two')?.entry.connection, 'conn-1234');
   const back = BoardRoom.restore('r1', logs.r1, { log: { write() {} }, onChange() {}, makeAgent: () => new FakeAgent('x') });
-  assert.equal(back.room.readUpTo['codex-app'], 6);
+  assert.equal(back.room.readUpTo[back.room.require('codex-app').id], 6);
 });
 
 // ---- waiting -------------------------------------------------------------------
@@ -216,10 +223,10 @@ test('a wait returns as soon as something new arrives, and marks it read', async
 });
 
 test('a wait passes over messages for someone else, then returns them all', async () => {
-  const { room, call } = board();
+  const { room, call, enter } = board();
   const b = room('r1');
-  await call('claude', 'read_messages', { room: 'r1' });
-  await call('codex', 'read_messages', { room: 'r1' });
+  await enter('claude', 'r1');
+  await enter('codex', 'r1');
   let done = false;
   const waiting = call('codex', 'wait_for_messages', {}, { holdMs: 5_000 }).then((r) => ((done = true), r));
   b.join({ who: 'echo', via: 'fake', id: 'e', label: 'Echo' });
@@ -276,12 +283,12 @@ test('only a stopped room ends a wait early', async () => {
 });
 
 test('one wait covers every open room the session joined: the longest waiting first, one room at a time', async () => {
-  const { room, call } = board();
+  const { room, call, enter } = board();
   const [r1, r2, r3] = [room('r1'), room('r2'), room('r3')];
   await assert.rejects(call('codex', 'wait_for_messages'), /haven't joined a room yet.*read_messages/);
-  await assert.rejects(call('codex', 'wait_for_messages', { room: 'r1' }), /takes no room any more.*no arguments/);
+  await assert.rejects(call('codex', 'wait_for_messages', { room: 'r1' }), /takes no "room" any more.*"rooms": \["8"\]/);
   assert.equal(r1.room.participants.length, 1, 'neither joins anything');
-  for (const r of ['r1', 'r2']) await call('codex', 'read_messages', { room: r });
+  for (const r of ['r1', 'r2']) await enter('codex', r);
 
   const tick = () => new Promise((r) => setTimeout(r, 3));
   r1.join({ who: 'echo', via: 'fake', id: 'e', label: 'Echo' });
@@ -313,7 +320,7 @@ test('a waiting session hears a room it was just added to', async () => {
   const b = room('r2', { anonymous: true });
   b.post(YOU, 'Come and help');
   const waiting = call('codex', 'wait_for_messages', {}, { holdMs: 5_000 });
-  joined(b, { app: 'codex', link: 'codex-session' });
+  addSession(b, { app: 'codex', link: 'codex-session' });
   const heard = await waiting;
   assert.deepEqual([heard.room, heard.you_are, texts(heard)], ['r2', 'Agent A', ['Come and help']]);
   assert.match(heard.first_time, /Tell your user.*anonymous/);
@@ -378,10 +385,10 @@ test('apps can not go on forever: a limit on posts since your last one', async (
 const OTHER = { link: 'claude-other' };
 
 test('two sessions of one app are two participants, each with its own marker', async () => {
-  const { room, call } = board();
+  const { room, call, enter } = board();
   const b = room('r1');
-  assert.equal((await call('claude', 'read_messages', { room: 'r1' })).you_are, 'Claude app');
-  await call('claude', 'read_messages', { room: 'r1' }, OTHER);
+  assert.equal((await enter('claude', 'r1')).you_are, 'Claude app');
+  await enter('claude', 'r1', OTHER);
   const waiting = call('claude', 'wait_for_messages', {}, { ...OTHER, holdMs: 5_000 });
   await call('claude', 'post_message', { room: 'r1', text: 'Hello, other me' });
   const heard = await waiting;
@@ -398,10 +405,10 @@ test('two sessions of one app are two participants, each with its own marker', a
 });
 
 test('a place can be taken back only by its own app, when its session is gone; every refusal says the same', async () => {
-  const { room, call, online, settled, logs } = board();
+  const { room, call, enter, online, settled, logs } = board();
   const b = room('r1', { agents: [{ kind: 'echo' }], anonymous: true });
-  await call('claude', 'read_messages', { room: 'r1' }); // Agent B
-  await call('codex', 'read_messages', { room: 'r1' }); // Agent C
+  await enter('claude', 'r1'); // Agent B
+  await enter('codex', 'r1'); // Agent C
   b.join({ who: 'claude', via: 'app' }); // Agent D, by hand: no session yet
   const take = (as: string, link = 'claude-new') => call('claude', 'read_messages', { room: 'r1', as }, { link });
   const refused = async (as: string, why: string) =>
@@ -417,29 +424,112 @@ test('a place can be taken back only by its own app, when its session is gone; e
   await refused('', 'no name');
   online.delete('claude-session');
   settled.yes = false;
-  await refused('Agent B', 'the first minute');
-  await refused('Agent D', 'the first minute, for any place');
+  for (const as of ['Agent B', 'Agent C', 'Agent D', 'Agent X', 'Mediator']) {
+    await assert.rejects(take(as), { message: 'Geotalk has just started. Ask again in 42 seconds.', code: 'conflict' }, `the first minute: the same for ${as}`);
+  }
   settled.yes = true;
   assert.equal(b.room.participants.length, 5, 'a refusal joins nothing');
 
   assert.equal((await take('agent b')).you_are, 'Agent B');
   assert.equal((await take('Agent B')).you_are, 'Agent B', 'asking for your own place is fine');
-  assert.equal((await call('claude', 'read_messages', { room: 'r1' })).you_are, 'Agent E', 'the old session, back after all, is someone new');
-  // A session that already has a place moves, and leaves the other one free.
+  assert.equal((await enter('claude', 'r1')).you_are, 'Agent E', 'the old session, back after all, is someone new');
+  // A session that already has a place moves, and the one it leaves is retired: nobody else gets it.
   assert.equal((await take('Agent D')).you_are, 'Agent D');
-  assert.equal((await take('Agent B', 'claude-third')).you_are, 'Agent B');
+  await assert.rejects(take('Agent B', 'claude-third'), { message: "You can't take that place." });
   const places = (r: BoardRoom) => r.room.participants.map((p) => [p.id, p.link]);
-  assert.deepEqual(places(b), [['you', undefined], ['A', undefined], ['B', 'claude-third'], ['C', 'codex-session'], ['D', 'claude-new'], ['E', 'claude-session']]);
+  assert.deepEqual(places(b), [['you', undefined], ['A', undefined], ['B', undefined], ['C', 'codex-session'], ['D', 'claude-new'], ['E', 'claude-session']]);
   const back = BoardRoom.restore('r1', logs.r1, { log: { write() {} }, onChange() {}, makeAgent: () => new FakeAgent('x') });
   assert.deepEqual(places(back), places(b), 'the log rebuilds who has which place');
 });
 
+/** What happened in room 22: a session comes back with a new id, joins as someone new, then asks for its old name. */
+async function comeBack(anonymous = true) {
+  const t = board();
+  const b = t.room('r1', { anonymous });
+  await t.call('claude', 'post_message', { room: 'r1', text: 'Before' }); // Agent A
+  await t.enter('codex', 'r1'); // Agent B
+  t.online.delete('claude-session');
+  const NEW = { link: 'claude-new', connection: 'conn-new' };
+  await t.call('claude', 'read_messages', { room: 'r1' }, NEW); // Agent C
+  await t.call('claude', 'post_message', { room: 'r1', text: 'As C' }, NEW);
+  await t.call('claude', 'read_messages', { room: 'r1', as: anonymous ? 'Agent A' : 'Claude app' }, NEW);
+  return { ...t, b, NEW };
+}
+const nobody = { log: { write() {} }, onChange() {}, makeAgent: () => new FakeAgent('x') };
+
+test('a place its session left is retired: no agent sees it, nobody can use it, and its messages stay', async () => {
+  const { b, call, logs, online } = await comeBack();
+  const retired = (r: BoardRoom) => r.room.participants.filter((p) => p.retired).map((p) => [publicId(p), r.room.labelOf(p.retired!.by), p.link]);
+  assert.deepEqual(retired(b), [['C', 'Agent A', undefined]]);
+  assert.deepEqual(retired(BoardRoom.restore('r1', logs.r1, nobody)), [['C', 'Agent A', undefined]]);
+
+  const seen = [
+    await call('codex', 'list_rooms'),
+    await call('codex', 'wait_for_messages', {}, { holdMs: 5 }),
+    await call('codex', 'wait_for_messages', {}, { holdMs: 5 }),
+    await call('codex', 'post_message', { room: 'r1', text: 'Who is here?' }),
+    await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-new' }),
+  ];
+  assert.deepEqual(seen[0].rooms[0].participants.map((p: any) => p.name), ['Mediator', 'Agent A']);
+  assert.equal(seen[1].messages.at(-1).sender, 'Agent C', 'what it wrote keeps its name');
+  assert.deepEqual(seen[2].rooms[0].participants.map((p: any) => p.name), ['Agent A']);
+  for (const r of [seen[0], seen[2], seen[3], seen[4]]) assert.doesNotMatch(JSON.stringify(r), /Agent C/);
+  await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Agent X'] }), { message: 'Nobody called "Agent X" is in this room. In it: Mediator, Agent A, Agent B.' });
+  await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Agent C'] }), { message: 'Agent C is no longer in this room. Leave that name out of "to".' });
+
+  // Not by the page's own routes either.
+  assert.throws(() => b.post('C', 'x'), /Agent C is no longer in this room/);
+  assert.throws(() => b.readAs('C'), /no longer in this room/);
+  assert.throws(() => b.remove('C'), /no longer in this room/);
+  assert.throws(() => b.join({ who: 'codex', via: 'app', parent: 'C' }), /no longer in this room/);
+  b.letBack('C');
+  assert.ok(b.room.require('C').retired, 'only what you removed can be let back in');
+  await assert.rejects(call('claude', 'read_messages', { room: 'r1', as: 'Agent C' }, { link: 'claude-third' }), { message: "You can't take that place." });
+  assert.equal(b.summary().participantCount, 3);
+  b.setAppPostLimit(3);
+  assert.equal(b.appPostsLeft(), 0, 'its posts still count');
+  b.setAppPostLimit(4);
+  online.delete('claude-new');
+  assert.equal((await call('claude', 'post_message', { room: 'r1', text: 'New' }, { link: 'claude-4' })).you_are, 'Agent D', 'its letter is not given out again');
+});
+
+test('going back to the place it left undoes a move, and frees the place it had taken', async () => {
+  const { b, call, logs, NEW, online } = await comeBack();
+  assert.equal((await call('claude', 'read_messages', { room: 'r1', as: 'Agent C' }, NEW)).you_are, 'Agent C');
+  const places = (r: BoardRoom) => r.room.participants.slice(1).map((p) => [publicId(p), p.link, p.retired?.by]);
+  const want = [['A', undefined, undefined], ['B', 'codex-session', undefined], ['C', 'claude-new', undefined]];
+  assert.deepEqual(places(b), want);
+  assert.deepEqual(logs.r1.filter((e) => e.type === 'participant.linked').map((e) => [e.participant, e.left, e.outcome].map((x) => b.room.labelOf(x))), [['Agent A', 'Agent C', 'retired'], ['Agent C', 'Agent A', 'freed']]);
+  assert.deepEqual(places(BoardRoom.restore('r1', logs.r1, nobody)), want);
+  online.add('claude-session');
+  assert.equal((await call('claude', 'read_messages', { room: 'r1', as: 'Agent A' })).you_are, 'Agent A', 'its own session can still have it');
+});
+
+test('the log says who had a place and which one was left; a room from before that comes out the same', async () => {
+  for (const anonymous of [true, false]) {
+    const { b, logs } = await comeBack(anonymous);
+    const [mine, , extra] = b.room.participants.slice(1).map((p) => p.id);
+    const { at: _at, ...line } = logs.r1.find((e) => e.type === 'participant.linked')!;
+    assert.deepEqual(line, { type: 'participant.linked', participant: mine, link: 'claude-new', from: 'claude-session', left: extra, outcome: 'retired', connection: 'conn-new' });
+    const old = logs.r1.map(({ from: _from, left: _left, outcome: _outcome, connection: _connection, ...e }) => e as LoggedEvent);
+    assert.deepEqual(BoardRoom.restore('r1', old, nobody).room.participants.find((p) => p.retired)?.id, extra);
+  }
+  // A place that lost its session some other way is not taken for one that was left.
+  const { room, call, enter, online } = board();
+  const b = room('r1', { anonymous: true });
+  await enter('claude', 'r1');
+  b.join({ who: 'claude', via: 'app' }); // by hand: never had a session
+  online.delete('claude-session');
+  await call('claude', 'read_messages', { room: 'r1', as: 'Agent A' }, OTHER);
+  assert.deepEqual(b.room.participants.filter((p) => p.retired), []);
+});
+
 test('everyone takes names from one row of letters, whoever joins first', async () => {
-  const { room, call } = board();
+  const { room, call, enter } = board();
   const b = room('r1', { agents: [{ kind: 'echo' }], anonymous: true });
-  assert.equal((await call('codex', 'read_messages', { room: 'r1' })).you_are, 'Agent B');
+  assert.equal((await enter('codex', 'r1')).you_are, 'Agent B');
   assert.equal(b.join({ kind: 'echo' }).id, 'C');
-  assert.equal((await call('claude', 'read_messages', { room: 'r1' })).you_are, 'Agent D');
+  assert.equal((await enter('claude', 'r1')).you_are, 'Agent D');
   const c = room('r2');
   c.join({ who: 'echo', via: 'fake', id: 'x', label: 'agent A' });
   c.join({ who: 'echo', via: 'fake', id: 'B', label: 'Bee' });
@@ -479,8 +569,9 @@ test('in an anonymous room, nothing geotalk writes names an app or a model', asy
     return r;
   };
   await go('claude', 'list_rooms');
+  addSession(b, { app: 'claude', link: 'claude-session' });
   const first = await go('claude', 'read_messages', { room: 'r1' });
-  assert.match(first.first_time, /^You are Agent D in this room\. Tell your user\. This room is anonymous\. Don't say or ask/);
+  assert.match(first.first_time, /^You are Agent D in this room\. Tell your user\. .* This room is anonymous\. Don't say or ask/);
   await go('claude', 'post_message', { room: 'r1', text: 'Question one' });
   assert.equal('first_time' in (await go('claude', 'wait_for_messages', {})), false, 'told once');
   await b.settled();
@@ -649,9 +740,9 @@ test('a notice starts no turn, names no room, and leaves "Needs you" alone', asy
 });
 
 test('a post says which of its readers have left, not who may be writing an answer', async () => {
-  const { room, call, doing, online } = board();
+  const { room, call, enter, doing, online } = board();
   const b = room('r1');
-  for (const link of ['gone', 'away', 'busy', 'waiting']) await call('claude', 'read_messages', { room: 'r1' }, { link });
+  for (const link of ['gone', 'away', 'busy', 'waiting']) await enter('claude', 'r1', { link });
   online.delete('gone');
   doing.away = { listening: false, idleMs: 3 * QUIET_MS + 5_000 };
   doing.busy = { listening: false, idleMs: QUIET_MS - 1 };
@@ -679,13 +770,13 @@ test('a post says which of its readers have left, not who may be writing an answ
 // ---- removing someone -----------------------------------------------------------------
 
 test('a removed session is told, can do nothing in the room, and can not get back in by itself', async () => {
-  const { room, call, logs, online } = board();
+  const { room, call, enter, logs, online } = board();
   const b = room('r1', { anonymous: true });
   const other = room('r2', { anonymous: true });
-  await call('codex', 'read_messages', { room: 'r1' }); // Agent A
-  await call('claude', 'read_messages', { room: 'r1' }); // Agent B
-  await call('claude', 'read_messages', { room: 'r2' });
-  await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-gone' }); // Agent C
+  await enter('codex', 'r1'); // Agent A
+  await enter('claude', 'r1'); // Agent B
+  await enter('claude', 'r2');
+  await enter('claude', 'r1', { link: 'claude-gone' }); // Agent C
   online.delete('claude-gone');
 
   const waiting = call('claude', 'wait_for_messages', {}, { holdMs: 5_000 });
@@ -731,16 +822,16 @@ test('a session finds out at its next call when it was not waiting; with no room
 });
 
 test('the others see that someone was removed and can not address it', async () => {
-  const { room, call } = board();
+  const { room, call, enter } = board();
   const b = room('r1');
   await call('claude', 'post_message', { room: 'r1', text: 'Hi' });
-  await call('codex', 'read_messages', { room: 'r1' });
+  await enter('codex', 'r1');
   b.remove('claude-app');
   assert.match((await call('codex', 'list_rooms')).rooms[0].participants[1].status, /^removed by the Mediator/);
   assert.deepEqual((await call('codex', 'read_messages', { room: 'r1' })).participants, [], 'it is not there any more');
   await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: ['Claude app'] }), /removed Claude app from this room/);
   assert.equal('not_listening' in (await call('codex', 'post_message', { room: 'r1', text: 'x' })), false);
-  assert.equal((await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-other' })).you_are, 'Claude app 2', 'the name stays taken');
+  assert.equal((await call('claude', 'post_message', { room: 'r1', text: 'x' }, { link: 'claude-other' })).you_are, 'Claude app 2', 'the name stays taken');
 });
 
 test('let back in, a session has its name and gets what it missed; both survive a restart', async () => {
@@ -782,14 +873,14 @@ test('a quiet notice wakes nobody and changes nothing else; it arrives with the 
   assert.deepEqual(texts(heard), [PEOPLE_NOTICE.removed('Claude app'), PEOPLE_NOTICE.returned('Claude app'), CHANGES_NOTICE.on], 'the notice about file changes still wakes everyone');
   assert.deepEqual(heard.messages.map((m: any) => [m.notice, 'to' in m]), [[true, false], [true, false], [true, false]]);
   const back = BoardRoom.restore('r1', logs.r1, quiet);
-  assert.deepEqual([back.room.title, back.appPostsLeft(), back.room.needs('claude-app')], ['', 2, true]);
+  assert.deepEqual([back.room.title, back.appPostsLeft(), back.room.needs(back.room.require('claude-app').id)], ['', 2, true]);
   assert.throws(() => b.post('codex-app', 'Sneaky', 'room', { to: [] }), /must be a list/, 'nobody else can post quietly');
 });
 
 test('agents geotalk runs get a quiet notice with their next input, and take no turn for it', async () => {
-  const { room, call, agents } = board();
+  const { room, call, enter, agents } = board();
   const b = room('r1', { agents: [{ kind: 'echo' }] });
-  await call('claude', 'read_messages', { room: 'r1' });
+  await enter('claude', 'r1');
   b.remove('claude-app');
   b.setApproveChanges(true);
   await b.settled();
@@ -822,7 +913,7 @@ test('your post wakes only those it names; the others get it with their next mes
 test('rooms it joined come first, by activity; the others only by number, so their order gives nothing away', async () => {
   const { room, call } = board();
   const all = [1, 2, 3, 4].map((n) => Object.assign(room(`r${n}`, { anonymous: true }), { number: n }));
-  await call('codex', 'read_messages', { room: 2 });
+  addSession(all[1], { app: 'codex', link: 'codex-session' });
   all[0].post(YOU, 'The newest activity');
   all[2].join({ kind: 'echo' });
   const { rooms } = await call('codex', 'list_rooms');
@@ -856,9 +947,9 @@ test('a session is told once that it was let back in, or took over a place, also
 });
 
 test('you see that someone asked for a place an open session holds, until that is settled', async () => {
-  const { room, call, online } = board();
+  const { room, call, enter, online } = board();
   const b = room('r1', { anonymous: true });
-  await call('claude', 'read_messages', { room: 'r1' }); // Agent A
+  await enter('claude', 'r1'); // Agent A
   const asked = () => b.snapshot().participants.find((p) => p.id === 'A')!.askedFor;
   const ask = (app: AppKind, as = 'Agent A') => call(app, 'read_messages', { room: 'r1', as }, { link: `${app}-new` });
   assert.equal(asked(), null);
@@ -879,4 +970,294 @@ test('busy is for a minute after the last use, and a closed session is away', ()
   assert.equal(doingNow(true, { listening: false, idleMs: QUIET_MS }), 'away');
   assert.equal(doingNow(true, { listening: false }), 'away');
   assert.equal(doingNow(false, { listening: false, idleMs: 0 }), 'away');
+});
+
+// ---- looking in, lasting names and waiting in chosen rooms --------------------------------
+
+const LINK = { link: 'claude-look' };
+
+test('reading only looks in: a temporary name that no agent sees, and no letter used up', async () => {
+  const { room, call, enter, logs } = board();
+  const b = room('r1', { anonymous: true });
+  await enter('codex', 'r1'); // Agent A
+  const look = await call('claude', 'read_messages', { room: 'r1' }, LINK);
+  assert.equal(look.you_are, 'Temp 1');
+  assert.match(look.first_time, /^You are only looking in on this room, as Temp 1\. The others don't see you\..*"rooms".*call read_messages again with "as" and that name\. This room is anonymous\./);
+  assert.equal((await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-2' })).you_are, 'Temp 2');
+
+  const seen = [
+    await call('codex', 'list_rooms'),
+    await call('codex', 'read_messages', { room: 'r1' }),
+    await call('codex', 'post_message', { room: 'r1', text: 'Anyone?' }),
+    await call('codex', 'wait_for_messages', {}, { holdMs: 5 }),
+  ];
+  assert.doesNotMatch(JSON.stringify(seen), /temp/i);
+  for (const to of ['Temp 1', 'temp-1', 'Nobody']) {
+    await assert.rejects(call('codex', 'post_message', { room: 'r1', text: 'x', to: [to] }), { message: `Nobody called "${to}" is in this room. In it: Mediator, Agent A.` });
+  }
+  assert.throws(() => b.post(YOU, 'x', 'room', { to: ['temp-1'] }), /No participant "temp-1"/);
+  assert.throws(() => b.join({ who: 'codex', via: 'app', parent: 'temp-1' }), /no lasting name yet/);
+  assert.equal(b.summary().participantCount, 2);
+
+  // It can read on, and what it is told is only for it.
+  assert.deepEqual(texts(await call('claude', 'read_messages', { room: 'r1' }, LINK)), ['Anyone?']);
+  b.remove('temp-2');
+  assert.deepEqual(b.room.entries.map((e) => e.text), ['Anyone?'], 'the others are not told that a temp was removed');
+  await assert.rejects(call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-2' }), /removed you from this room/);
+  assert.equal((await call('claude', 'post_message', { room: 'r1', text: 'Hi' }, LINK)).you_are, 'Agent B', 'two looked in, and the next letter is still B');
+  assert.equal((await call('claude', 'read_messages', { room: 'r1' }, { link: 'claude-3' })).you_are, 'Temp 3', 'numbers are not used again');
+  const back = BoardRoom.restore('r1', logs.r1, nobody);
+  assert.deepEqual(back.room.participants, b.room.participants);
+  await call('claude', 'post_message', { room: 'r1', text: 'Hi' }, { link: 'claude-4' });
+  await call('claude', 'post_message', { room: 'r1', text: 'Hi' }, { link: 'claude-3' });
+  assert.deepEqual((await call('codex', 'list_rooms')).rooms[0].participants.map((p: any) => p.name), ['Mediator', 'Agent B', 'Agent C', 'Agent D'], 'in the order of their lasting names');
+  assert.deepEqual(BoardRoom.restore('r1', logs.r1, nobody).room.participants, b.room.participants);
+  assert.equal(back.join({ who: 'claude', via: 'app', link: 'x-session', temp: true }).label, 'Temp 4', 'nor after a restart');
+});
+
+test('a post gives the lasting name, but not a refused one', async () => {
+  const { room, call, enter, logs } = board();
+  const b = room('r1', { anonymous: true, appPostLimit: 1 });
+  await enter('codex', 'r1');
+  await call('codex', 'post_message', { room: 'r1', text: 'Uses up the limit' });
+  await call('claude', 'read_messages', { room: 'r1' }, LINK);
+  const post = (more: object) => call('claude', 'post_message', { room: 'r1', text: 'x', ...more }, LINK);
+  await assert.rejects(post({}), /app post limit/);
+  await assert.rejects(post({ text: '  ' }), /empty/);
+  await assert.rejects(post({ to: ['Agent Q'] }), /Nobody called/);
+  assert.equal(b.room.placeOf('claude', LINK.link)?.temp, true);
+  b.setAppPostLimit(5);
+  const posted = await post({ to: ['Agent A'] });
+  assert.deepEqual([posted.you_are, posted.your_place], ['Agent B', 'This is your lasting name here. Tell your user.']);
+  assert.equal('your_place' in (await post({})), false, 'said once');
+  assert.equal('your_place' in (await call('claude', 'read_messages', { room: 'r1' }, LINK)), false);
+  const { at: _at, ...line } = logs.r1.find((e) => e.type === 'participant.promoted')!;
+  assert.deepEqual(line, { type: 'participant.promoted', participant: 'temp-1', publicId: 'B', label: 'Agent B', from: 'Temp 1', by: 'post', connection: 'conn-0000' });
+});
+
+test('a promoted session keeps its id in the log, and is its letter to everyone else, also after a restart', async () => {
+  const { rooms, room, call, enter, logs, hooks } = board();
+  const b = room('r1', { anonymous: true });
+  await enter('codex', 'r1');
+  b.post(YOU, 'Hello');
+  await call('claude', 'read_messages', { room: 'r1' }, LINK);
+  await call('claude', 'post_message', { room: 'r1', text: 'From B' }, LINK);
+  for (const restarted of [false, true]) {
+    if (restarted) rooms[0] = BoardRoom.restore('r1', logs.r1, hooks('r1'));
+    const r = rooms[0];
+    assert.equal(r.room.placeOf('claude', LINK.link)?.id, 'temp-1');
+    assert.equal(r.room.entries[1].author, 'temp-1');
+    assert.deepEqual([r.room.unread('temp-1').length, r.room.readUpTo['temp-1'] > 0], [0, true], 'its marker came along');
+    const read = await call('codex', 'read_messages', { room: 'r1', from: 2 });
+    assert.deepEqual([read.messages[0].sender, read.messages[0].sender_id], ['Agent B', 'B']);
+    assert.deepEqual((await call('codex', 'list_rooms')).rooms[0].participants.map((p: any) => p.id), ['you', 'B']);
+    for (const to of ['B', 'Agent B', 'agent b']) await call('codex', 'post_message', { room: 'r1', text: `For ${to}`, to: [to] });
+    const heard = await call('claude', 'wait_for_messages', {}, LINK);
+    assert.deepEqual(heard.messages.map((m: any) => m.to), [['Agent B'], ['Agent B'], ['Agent B']]);
+    assert.deepEqual(r.readAs('A', { rereadFrom: 3 }).entries[0].to, ['B'], "the page's own route says the same");
+    assert.equal(r.readAs('B').entries.length, 0, 'and finds it by its letter');
+    assert.doesNotMatch(JSON.stringify([read, heard]), /temp-/);
+  }
+});
+
+test('a subagent of a promoted session goes by its lasting id, not the temporary one', async () => {
+  const { rooms, room, call, enter, logs, hooks } = board();
+  for (const [id, anonymous, child] of [['r1', true, 'A.sub'], ['r2', false, 'claude-app.sub']] as const) {
+    const b = room(id, { anonymous });
+    await call('claude', 'read_messages', { room: id }, LINK);
+    await call('claude', 'post_message', { room: id, text: 'In' }, LINK);
+    const parent = b.room.placeOf('claude', LINK.link)!;
+    assert.equal(parent.id, 'temp-1');
+    // By its public or its internal id; run by geotalk, an app or a test fake.
+    const made = [b.join({ kind: 'echo', parent: publicId(parent) }), b.join({ who: 'claude', via: 'app', parent: parent.id }), b.join({ who: 'echo', via: 'fake', parent: publicId(parent) })];
+    assert.deepEqual(made.map((p) => [p.id, p.parent]), [[child, 'temp-1'], [`${child}-2`, 'temp-1'], [`${child}-3`, 'temp-1']]);
+    assert.deepEqual(made.map((p) => p.label), ['sub', 'sub-2', 'sub-3'].map((x) => `${parent.label} › ${x}`));
+    await enter('codex', id);
+    for (const restarted of [false, true]) {
+      if (restarted) rooms[rooms.indexOf(b)] = BoardRoom.restore(id, logs[id], hooks(id));
+      const list = (await call('codex', 'list_rooms')).rooms.find((r: any) => r.room === id);
+      const sent = await call('codex', 'post_message', { room: id, text: 'For the child', to: [`${child}-3`] });
+      const read = await call('codex', 'read_messages', { room: id, from: 1 });
+      assert.deepEqual(read.messages.at(-1).to, [`${parent.label} › sub-3`]);
+      assert.doesNotMatch(JSON.stringify([list, sent, read]), /temp-/);
+    }
+  }
+});
+
+test('taking back an old name drops the temporary one, and uses up no letter', async () => {
+  const { room, call, enter, online, logs } = board();
+  const b = room('r1', { anonymous: true });
+  await enter('claude', 'r1');
+  online.delete('claude-session');
+  await call('claude', 'read_messages', { room: 'r1' }, LINK);
+  const back = await call('claude', 'read_messages', { room: 'r1', as: 'Agent A' }, LINK);
+  assert.equal(back.you_are, 'Agent A');
+  assert.deepEqual(b.room.participants.map((p) => p.label), ['Mediator', 'Agent A']);
+  const line = logs.r1.find((e) => e.type === 'participant.linked')!;
+  assert.deepEqual([line.left, line.outcome], ['temp-1', 'dropped']);
+  assert.deepEqual(BoardRoom.restore('r1', logs.r1, nobody).room.participants, b.room.participants);
+  assert.equal((await call('claude', 'post_message', { room: 'r1', text: 'x' }, { link: 'claude-5' })).you_are, 'Agent B');
+});
+
+test('looking in on one room and waiting in another leaves no name behind, and wakes nobody there', async () => {
+  const { room, call } = board();
+  const [r1, r2] = [room('r1', { anonymous: true }), room('r2', { anonymous: true })];
+  for (const r of ['r1', 'r2']) await call('claude', 'read_messages', { room: r }, LINK);
+  const wait = (args: object = {}, more: Partial<ToolCall> = {}) => call('claude', 'wait_for_messages', args, { ...LINK, holdMs: 5_000, ...more });
+
+  const choose = await wait();
+  assert.deepEqual([choose.status, choose.messages], ['choose_rooms', []]);
+  assert.match(choose.note, /"r1" and "r2"/);
+  assert.ok(r1.room.placeOf('claude', LINK.link)?.temp && r2.room.placeOf('claude', LINK.link)?.temp);
+
+  let done = false;
+  const waiting = wait({ rooms: ['r2'] }).then((r) => ((done = true), r));
+  assert.equal(r2.room.placeOf('claude', LINK.link)?.label, 'Agent A');
+  r1.post(YOU, 'Not for one that only looked in');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(done, false);
+  r2.post(YOU, 'Here');
+  const heard = await waiting;
+  assert.deepEqual([heard.room, heard.you_are, heard.your_place, texts(heard)], ['r2', 'Agent A', 'This is your lasting name here. Tell your user.', ['Here']]);
+
+  // A plain wait now covers r2 only, and says so once, at once.
+  const said = await wait();
+  assert.equal(said.status, 'not_waiting_everywhere');
+  assert.match(said.note, /only looking in on "r1"/);
+  const timedOut = await wait({}, { holdMs: 10 });
+  assert.deepEqual([timedOut.status, timedOut.rooms.map((r: any) => r.room)], ['waiting', ['r2']]);
+  assert.equal(r1.room.placeOf('claude', LINK.link)?.temp, true);
+});
+
+test('a room it only posted in, without reading, is no reason to end a wait in another', async () => {
+  const { room, call } = board();
+  const r1 = room('r1');
+  room('r2');
+  for (const r of ['r1', 'r2']) await call('claude', 'post_message', { room: r, text: 'In' }, LINK);
+  r1.post(YOU, 'Not this one');
+  assert.equal((await call('claude', 'wait_for_messages', { rooms: ['r2'] }, { ...LINK, holdMs: 10 })).status, 'waiting');
+});
+
+test('src/mcp.ts going on with a wait is not a new call: nothing is said or refused then', async () => {
+  const { room, call, enter } = board();
+  await enter('claude', (room('r1'), 'r1'), LINK);
+  room('r2');
+  const r3 = room('r3');
+  await enter('claude', 'r3', LINK);
+  await call('claude', 'read_messages', { room: 'r2' }, LINK);
+  const on = (args: object) => call('claude', 'wait_for_messages', args, { ...LINK, holdMs: 5, continued: true });
+  assert.equal((await on({})).status, 'waiting');
+  r3.stop();
+  assert.deepEqual((await on({ rooms: ['r1', 'r3'] })).rooms.map((r: any) => r.room), ['r1'], 'the wait goes on in the others');
+  assert.equal((await on({ rooms: ['r3'] })).status, 'ended');
+});
+
+test('with one room it can mean, a plain wait joins it', async () => {
+  const { room, call } = board();
+  const [r1, stopped, gone] = [room('r1', { anonymous: true }), room('r2'), room('r3')];
+  for (const r of ['r1', 'r2', 'r3']) await call('claude', 'read_messages', { room: r }, LINK);
+  stopped.stop();
+  gone.remove(gone.room.placeOf('claude', LINK.link)!.id);
+  assert.equal((await call('claude', 'wait_for_messages', {}, { ...LINK, holdMs: 5 })).status, 'removed', 'a removal comes first');
+  const r = await call('claude', 'wait_for_messages', {}, { ...LINK, holdMs: 5 });
+  assert.deepEqual([r.status, r.rooms.map((x: any) => x.you_are)], ['waiting', ['Agent A']], 'stopped rooms and removals do not count');
+  assert.equal(r1.room.placeOf('claude', LINK.link)?.temp, undefined);
+});
+
+test('one wrong room refuses the whole wait, and joins none', async () => {
+  const { room, call } = board();
+  const [r1, r2, r3] = [room('r1'), room('r2'), room('r3')];
+  room('r4');
+  for (const r of ['r1', 'r2', 'r3']) await call('claude', 'read_messages', { room: r }, LINK);
+  r2.stop();
+  r3.remove('temp-1');
+  assert.equal((await call('claude', 'wait_for_messages', {}, LINK)).status, 'removed');
+  const wait = (rooms: unknown) => call('claude', 'wait_for_messages', { rooms }, LINK);
+  for (const [bad, why] of [['r2', /"r2" is stopped/], ['r3', /removed you from "r3"/], ['r4', /haven't read "r4" yet/], ['r9', /no room "r9"/], ['old', /older format/]] as const) {
+    await assert.rejects(wait(['r1', bad]), why);
+    assert.equal(r1.room.placeOf('claude', LINK.link)?.temp, true, `still a temp after ${bad}`);
+  }
+  await assert.rejects(wait([]), /name at least one room, or leave "rooms" out/);
+  await assert.rejects(wait('r1'), /list of 1 to 20 room numbers/);
+  await assert.rejects(wait([1.5]), /must be text/);
+  Object.assign(r1, { number: 7 });
+  assert.equal((await call('claude', 'wait_for_messages', { rooms: [7, '7'] }, { ...LINK, holdMs: 5 })).status, 'waiting', 'a plain number does too');
+});
+
+test('a removal and file changes switched off get through, whatever rooms a wait names', async () => {
+  const { room, call, enter } = board();
+  const [r1, r2, r3] = [room('r1'), room('r2'), room('r3')];
+  for (const r of ['r1', 'r2']) await enter('claude', r, LINK);
+  await call('claude', 'read_messages', { room: 'r3' }, LINK); // looking in
+  const wait = () => call('claude', 'wait_for_messages', { rooms: ['r1'] }, { ...LINK, holdMs: 40 });
+  for (const other of [r2, r3]) {
+    other.setApproveChanges(true);
+    assert.equal((await wait()).status, 'waiting', 'switched on can wait');
+    const held = wait();
+    other.setApproveChanges(false);
+    const heard = await held;
+    assert.deepEqual([heard.status, heard.room, heard.mediator_can_approve_changes, texts(heard).at(-1)], ['messages', other.id, false, CHANGES_NOTICE.off]);
+    other.post(YOU, 'An ordinary message');
+    assert.equal((await wait()).status, 'waiting');
+    const removed = wait();
+    other.remove(other.room.placeOf('claude', LINK.link)!.id);
+    assert.deepEqual([(await removed).status, (await removed).room], ['removed', other.id]);
+  }
+  r1.post(YOU, 'And here');
+  assert.deepEqual(texts(await wait()), ['And here']);
+});
+
+test('a removal and file changes switched off come before any question about rooms, and before joining one', async () => {
+  const { room, call } = board();
+  const rooms = ['r1', 'r2', 'r3'].map((id) => room(id));
+  const temp = (b: BoardRoom) => b.room.placeOf('claude', LINK.link)?.temp;
+  for (const { id } of rooms) await call('claude', 'read_messages', { room: id }, LINK);
+  const wait = (args: object = {}) => call('claude', 'wait_for_messages', args, { ...LINK, holdMs: 5 });
+  const [r1, r2, r3] = rooms;
+
+  r3.remove('temp-1');
+  r1.setApproveChanges(true);
+  r1.setApproveChanges(false);
+  const told = [await wait(), await wait(), await wait()];
+  assert.deepEqual(told.map((r) => [r.status, r.room]), [['removed', 'r3'], ['messages', 'r1'], ['choose_rooms', undefined]]);
+  assert.equal(texts(told[1]).at(-1), CHANGES_NOTICE.off);
+  assert.equal(r3.room.participant('temp-1')?.removed?.told, true);
+
+  // Also before a refused choice of rooms.
+  r1.setApproveChanges(true);
+  r1.setApproveChanges(false);
+  assert.equal((await wait({ rooms: ['r9'] })).room, 'r1');
+  await assert.rejects(wait({ rooms: ['r9'] }), /no room "r9"/);
+
+  // With one room left, it hears about the other before it joins that one.
+  r2.remove('temp-1');
+  assert.deepEqual([(await wait()).status, temp(r1)], ['removed', true]);
+  r1.setApproveChanges(true);
+  r1.setApproveChanges(false);
+  assert.deepEqual([(await wait()).status, temp(r1)], ['messages', true]);
+  assert.deepEqual([(await wait()).status, temp(r1)], ['waiting', undefined]);
+});
+
+test('when you add a session to a room during a wait, it hears that room, whatever rooms it named', async () => {
+  const { room, call, enter } = board();
+  const [, r2, r3] = [room('r1'), room('r2', { anonymous: true }), room('r3', { anonymous: true })];
+  await enter('claude', 'r1', LINK);
+  await call('claude', 'read_messages', { room: 'r2' }, LINK); // looking in
+  const wait = () => call('claude', 'wait_for_messages', { rooms: ['r1'] }, { ...LINK, holdMs: 1_000 });
+  for (const r of [r2, r3]) {
+    const held = wait();
+    r.post(YOU, 'Welcome');
+    const place = addSession(r, { app: 'claude', link: LINK.link });
+    assert.deepEqual([place.label, place.temp], ['Agent A', undefined]);
+    const heard = await held;
+    assert.deepEqual([heard.room, texts(heard)], [r.id, ['Welcome']]);
+    if (r === r2) assert.match(heard.your_place, /^The Mediator has added you to this room\./);
+    else assert.match(heard.first_time, /^You are Agent A in this room\. Tell your user\./);
+  }
+});
+
+test('what a session is told when it connects is not cut off, and covers looking in', () => {
+  assert.ok(INSTRUCTIONS.length <= 4_096, `${INSTRUCTIONS.length} characters`);
+  assert.match(INSTRUCTIONS, /only looks in/);
+  assert.match(INSTRUCTIONS, /"as" in read_messages/);
 });

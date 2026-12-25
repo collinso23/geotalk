@@ -4,7 +4,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText } from './api.ts';
+import { membersOf } from './format.ts';
+import { readLink, roomOf, type MessageLink } from './links.ts';
 import { ArchiveView } from './components/ArchiveView.tsx';
+import { BoardNotes } from './components/BoardNotes.tsx';
 import { ConnectionsView } from './components/ConnectionsView.tsx';
 import { NewRoomForm } from './components/NewRoomForm.tsx';
 import { Participants } from './components/Participants.tsx';
@@ -12,14 +15,15 @@ import { RoomList } from './components/RoomList.tsx';
 import { RoomOptions } from './components/RoomOptions.tsx';
 import { RoomView } from './components/RoomView.tsx';
 import { Panel, PanelArea, PanelsMenu } from './panels/Panels.tsx';
-import type { AgentInfo, AppState, Boot, LivePieces, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
+import { useDrafts } from './useDrafts.ts';
+import type { AgentInfo, AppState, Boot, LivePieces, LogProblem, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
 
 type Live = 'connecting' | 'live' | 'reconnecting';
 type LiveEvent =
   | { type: 'room'; summary: RoomSummary; room: RoomSnapshot }
   | { type: 'live'; live: LivePieces }
   | { type: 'agents'; agents: AgentInfo[] }
-  | { type: 'connections'; apps: AppState[] };
+  | { type: 'connections'; apps: AppState[]; problem: LogProblem };
 
 /** The views with `next` in place, unless a newer state of that room is already there. */
 function withView(prev: Record<string, View>, next: View): Record<string, View> {
@@ -44,8 +48,15 @@ export function App() {
   /** What the main area shows when no room is open. */
   const [panel, setPanel] = useState<'new' | 'connections' | null>(null);
   const [apps, setApps] = useState<AppState[] | null>(null);
+  const [problem, setProblem] = useState<LogProblem>(null);
   const [live, setLive] = useState<Live>('connecting');
   const [error, setError] = useState('');
+  /** How the last fetch of each room went. A room that isn't 'ok' may show old messages. */
+  const [fetched, setFetched] = useState<Record<string, 'busy' | 'ok' | 'failed'>>({});
+  const fetches = useRef<Record<string, number>>({});
+  /** The link you followed, and the message to go to once its room is there. */
+  const [link, setLink] = useState<MessageLink | null>(() => readLink(location.hash));
+  const [goTo, setGoTo] = useState<{ room: string; message: number } | null>(null);
   const [announcement, setAnnouncement] = useState('');
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -67,15 +78,26 @@ export function App() {
     setSummaries(Object.fromEntries(s.rooms.map((r) => [r.id, r])));
   }, []);
 
+  /** Fetches a room's current state. What the page had until then stays visible, and the page says that it may be old. */
   const loadView = useCallback(async (id: string) => {
-    const v = await api<View>(`/api/rooms/${id}`);
-    setViews((prev) => withView(prev, v));
+    const n = (fetches.current[id] = (fetches.current[id] ?? 0) + 1);
+    const done = (how: 'busy' | 'ok' | 'failed') => n === fetches.current[id] && setFetched((prev) => ({ ...prev, [id]: how }));
+    done('busy');
+    try {
+      const v = await api<View>(`/api/rooms/${id}`);
+      setViews((prev) => withView(prev, v));
+      done('ok');
+    } catch {
+      done('failed');
+    }
   }, []);
 
   const putRoom = useCallback((room: RoomSnapshot, summary?: RoomSummary) => {
     setViews((prev) => withView(prev, room));
+    setFetched((prev) => (prev[room.id] === 'failed' ? { ...prev, [room.id]: 'ok' } : prev));
     if (summary) setSummaries((prev) => ({ ...prev, [room.id]: summary }));
   }, []);
+  const drafts = useDrafts(putRoom);
 
   useEffect(() => {
     loadState().catch((err) => setError(errorText(err)));
@@ -94,7 +116,7 @@ export function App() {
       if (!dropped) return;
       dropped = false;
       loadState().catch(() => {});
-      if (selectedRef.current) loadView(selectedRef.current).catch(() => {});
+      if (selectedRef.current) void loadView(selectedRef.current); // the others are fetched when you open them
     };
     source.onerror = () => {
       dropped = true;
@@ -102,7 +124,10 @@ export function App() {
     };
     source.onmessage = (e) => {
       const data = JSON.parse(e.data) as LiveEvent;
-      if (data.type === 'connections') setApps(data.apps);
+      if (data.type === 'connections') {
+        setApps(data.apps);
+        setProblem(data.problem);
+      }
       if (data.type === 'live') setViews((prev) => withPieces(prev, data.live));
       if (data.type === 'agents') setBoot((prev) => prev && { ...prev, agents: data.agents });
       if (data.type !== 'room') return;
@@ -121,13 +146,44 @@ export function App() {
     setSelected(null);
   }
 
-  function select(id: string) {
-    setPanel(null);
-    setSelected(id);
-    if (!views[id]) loadView(id).catch((err) => setError(errorText(err)));
-  }
+  const select = useCallback(
+    (id: string) => {
+      setPanel(null);
+      setSelected(id);
+      setGoTo(null);
+      void loadView(id); // always: what the page has of it can be old
+    },
+    [loadView],
+  );
+
+  useEffect(() => {
+    const follow = () => {
+      const next = readLink(location.hash);
+      if (next) setLink(next);
+    };
+    window.addEventListener('hashchange', follow);
+    return () => window.removeEventListener('hashchange', follow);
+  }, []);
+
+  // A link can be there before the list of rooms is.
+  useEffect(() => {
+    if (!link || !boot) return;
+    setLink(null);
+    const room = roomOf(link, Object.values(summaries));
+    if (!room) {
+      setError(`There is no room ${link.room}, which the link is for.`);
+      return;
+    }
+    setError('');
+    if (selectedRef.current !== room.id) select(room.id);
+    else void loadView(room.id); // the message may be newer than what the page has
+    setGoTo({ room: room.id, message: link.message });
+  }, [link, boot, summaries, select, loadView]);
 
   const view = selected ? views[selected] : undefined;
+  const state = selected ? fetched[selected] : undefined;
+  /** You followed a link to a message that isn't there, now that the room is up to date. */
+  const missing = goTo && view && !view.readOnly && goTo.room === view.id && state === 'ok' && !view.entries.some((e) => e.seq === goTo.message);
   /** The open room, unless it's a read-only log, which has no options. */
   const room = view && !view.readOnly ? view : undefined;
   const noRoom = view ? 'A read-only log has none.' : 'Nothing here until you open a room.';
@@ -137,7 +193,8 @@ export function App() {
   const showing = panel ?? view?.id;
   useEffect(() => {
     if (!showing) return;
-    mainBody.current?.focus({ preventScroll: true });
+    // Already in it, on a message that a link goes to.
+    if (!mainBody.current?.contains(document.activeElement)) mainBody.current?.focus({ preventScroll: true });
     if (panel) mainBody.current?.parentElement?.scrollIntoView({ block: 'start' });
   }, [showing, panel]);
 
@@ -161,12 +218,14 @@ export function App() {
         <PanelsMenu />
       </header>
 
+      <BoardNotes apps={apps ?? []} problem={problem} onApps={setApps} />
+
       <PanelArea>
         <Panel id="rooms" title="Rooms">
           <RoomList summaries={Object.values(summaries)} selected={selected} onSelect={select} />
         </Panel>
 
-        <Panel id="people" title={room ? `Participants (${room.participants.filter((p) => !p.removed).length})` : 'Participants'} contentKey={room?.id}>
+        <Panel id="people" title={room ? `Participants (${membersOf(room).length})` : 'Participants'} contentKey={room?.id}>
           {room && boot ? (
             <Participants room={room} boot={boot} apps={apps ?? []} announce={announce} onUpdate={putRoom} />
           ) : (
@@ -201,6 +260,20 @@ export function App() {
               {error}
             </p>
           )}
+          {view && (state === 'failed' || (live === 'reconnecting' && !view.readOnly)) && (
+            <p className="stale" role="status">
+              Geotalk doesn’t answer, so this may be out of date.{' '}
+              <button type="button" onClick={() => void loadView(view.id)}>
+                Try again
+              </button>
+            </p>
+          )}
+          {view && state === 'busy' && <p className="fetching" role="status">Getting the latest messages…</p>}
+          {missing && (
+            <p className="error" role="alert">
+              This room has no message {goTo.message}.
+            </p>
+          )}
           {panel === 'connections' ? (
             <ConnectionsView apps={apps} live={live === 'live'} onApps={setApps} onOpenRoom={select} announce={announce} />
           ) : panel === 'new' && boot ? (
@@ -217,10 +290,23 @@ export function App() {
             view.readOnly ? (
               <ArchiveView log={view} runsDir={boot.runsDir} />
             ) : (
-              <RoomView room={view} apps={apps ?? []} announce={announce} onUpdate={putRoom} />
+              <RoomView room={view} apps={apps ?? []} drafts={drafts} goTo={goTo?.room === view.id ? goTo : null} announce={announce} onUpdate={putRoom} />
             )
           ) : (
-            <div className="empty">{selected ? 'Loading…' : 'Create a room, or pick one from the list.'}</div>
+            <div className="empty">
+              {!selected ? (
+                'Create a room, or pick one from the list.'
+              ) : state === 'failed' ? (
+                <>
+                  Geotalk couldn’t open this room.{' '}
+                  <button type="button" onClick={() => void loadView(selected)}>
+                    Try again
+                  </button>
+                </>
+              ) : (
+                'Loading…'
+              )}
+            </div>
           )}
         </Panel>
       </PanelArea>

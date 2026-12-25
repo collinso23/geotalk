@@ -111,11 +111,15 @@ server.listen(config.port, '127.0.0.1', () => {
   }
 });
 
+let stopping = false;
 /** Normally takes a moment. The limit is for a program that can't be ended, and leaves time to log that. */
 function shutdown(): void {
+  if (stopping) return;
+  stopping = true;
   server.close();
   setTimeout(() => process.exit(0), GRACE_MS + 1_000).unref();
   void Promise.all([gate.stop(), board.shutdown()]).then(() => process.exit(0));
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// Ctrl+C, a request to end, and on Windows closing the window and Ctrl+Break. After
+// anything else, such as a power cut, the next start keeps the apps switched off.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) process.on(signal, shutdown);

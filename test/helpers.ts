@@ -35,8 +35,8 @@ export class FakeAgent implements Agent {
         }
       };
       turn.signal.addEventListener('abort', () => reject(new AbortedError()), { once: true });
-      if (this.hold) this.release = finish;
-      else setImmediate(finish);
+      if (this.hold && !turn.signal.aborted) this.release = finish;
+      else setImmediate(finish); // also when the turn was cut off during `during`: a reply can still come then
     });
   }
 

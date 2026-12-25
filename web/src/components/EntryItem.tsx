@@ -1,6 +1,7 @@
 import { colorOf, fmtTime, labelOf, OBSERVED, quoteArg, turnFacts } from '../format.ts';
 import { privateKind } from '../../../src/room.ts';
 import { countHidden } from '../../../src/text.ts';
+import { fmtDay, linkTo } from '../links.ts';
 import { YOU, type Entry, type RoomSnapshot } from '../types.ts';
 import { ShareNote } from './ShareNote.tsx';
 import { ToolCalls } from './ToolCalls.tsx';
@@ -8,15 +9,27 @@ import { ToolCalls } from './ToolCalls.tsx';
 interface Props {
   entry: Entry;
   room: RoomSnapshot;
+  /** You followed a link to it. */
+  linked: boolean;
   announce: (text: string) => void;
   onUpdate: (room: RoomSnapshot) => void;
 }
 
+/** The line between two messages from different days. */
+export function DayLine({ at }: { at: string }) {
+  return (
+    <li className="day">
+      <time dateTime={at}>{fmtDay(at)}</time>
+    </li>
+  );
+}
+
 /**
  * One message. Its text is shown as text, never as HTML. A private one is folded
- * to a line: you can read it, but it isn't part of what the room says.
+ * to a line: you can read it, but it isn't part of what the room says. A link to
+ * it opens it.
  */
-export function EntryItem({ entry: e, room, announce, onUpdate }: Props) {
+export function EntryItem({ entry: e, room, linked, announce, onUpdate }: Props) {
   const isPrivate = e.visibility === 'private';
   const body = (
     <>
@@ -27,23 +40,36 @@ export function EntryItem({ entry: e, room, announce, onUpdate }: Props) {
     </>
   );
   return (
-    <li className={`msg msg-${colorOf(room, e.author)}${isPrivate ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
+    <li id={linkTo(room, e.seq).slice(1)} tabIndex={-1} className={`msg msg-${colorOf(room, e.author)}${linked ? ' msg-linked' : ''}${isPrivate ? ' msg-private' : ''}${e.notice ? ' msg-notice' : ''}`}>
       {isPrivate ? (
-        <details>
-          <summary className="msg-head">
-            <Head entry={e} room={room} />
-          </summary>
-          {body}
-        </details>
+        <>
+          <NumberLink entry={e} room={room} />
+          <details open={linked}>
+            <summary className="msg-head">
+              <Head entry={e} room={room} />
+            </summary>
+            {body}
+          </details>
+        </>
       ) : (
         <>
           <div className="msg-head">
+            <NumberLink entry={e} room={room} />
             <Head entry={e} room={room} />
           </div>
           {body}
         </>
       )}
     </li>
+  );
+}
+
+/** Agents use this number to point at a message. */
+function NumberLink({ entry: e, room }: Pick<Props, 'entry' | 'room'>) {
+  return (
+    <a className="number" href={linkTo(room, e.seq)} title="Link to this message">
+      <span className="sr-only">Message </span>#{e.seq}
+    </a>
   );
 }
 
@@ -93,9 +119,9 @@ function Head({ entry: e, room }: Pick<Props, 'entry' | 'room'>) {
         </span>
       )}
       {e.turn !== undefined && <span className="turn">turn {e.turn}</span>}
-      <span className="when">
-        <span title="Agents use this number to point at a message.">#{e.seq}</span> <time dateTime={e.at}>{fmtTime(e.at)}</time>
-      </span>
+      <time className="when" dateTime={e.at}>
+        {fmtTime(e.at)}
+      </time>
     </>
   );
 }

@@ -15,8 +15,8 @@ export function LiveTurn({ room, onUpdate }: { room: RoomSnapshot; onUpdate: (ro
   const now = useNow(1_000);
   const [error, setError] = useState('');
   const box = useRef<HTMLElement>(null);
-  /** You stopped it, and its program is just ending. */
-  const stopping = active !== null && room.status !== 'running' && room.status !== 'pausing';
+  /** You stopped it, or the room can't be saved, and its program is just ending. */
+  const stopping = active !== null && ((room.status !== 'running' && room.status !== 'pausing') || room.blocked !== null);
 
   // When it goes away with the focus in it, the focus moves on to the message box.
   useLayoutEffect(() => {

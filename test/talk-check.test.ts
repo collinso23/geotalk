@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { AbortedError, type Agent } from '../src/agents.ts';
+import { SaveError } from '../src/room.ts';
 import { checksLog, Gate, libraryVersion, realPrograms, saveModelList, type ModelList, type Programs } from '../src/talk-check.ts';
 import { FakeAgent, until } from './helpers.ts';
 
@@ -46,7 +47,7 @@ function computer(runsDir = mkdtempSync(join(tmpdir(), 'geotalk-gate-'))) {
   const gate = (library = 'v1') => new Gate(programs, { ...checksLog(runsDir), library, onChecked: (kind) => news.push(kind) });
   /** As `npm run talk-check`: whatever passed before, it checks again. */
   const command = () => new Gate(programs, { log: checksLog(runsDir).log, library: 'v1' });
-  return { state, checked, news, gate, command };
+  return { state, checked, news, programs, gate, command };
 }
 
 test('a version and model are checked once, and again after an update of either side', async () => {
@@ -100,6 +101,18 @@ test('the latest check counts: a failed one takes back an earlier pass', async (
   checked.length = 0;
   await gate().ready('claude', ['', 'opus']);
   assert.deepEqual(checked, [['claude', 'opus']], 'the other one passed both times');
+});
+
+test('a result that cannot be saved counts for as long as geotalk runs', async (t) => {
+  const { state, checked, programs } = computer();
+  const warned = t.mock.method(console, 'warn', () => {});
+  const gate = new Gate(programs, { log: { write: () => { throw new SaveError('Not saved.', new Error('disk full')); } }, library: 'v1' });
+  state.wrong = { opus: ['It could read a file.'] };
+  await assert.rejects(gate.ready('claude', ['', 'opus']), /with opus didn't pass/);
+  await gate.ready('claude', ['']);
+  assert.deepEqual([gate.problem('claude', ''), gate.problem('claude', 'opus')], [undefined, 'It could read a file.']);
+  assert.deepEqual(checked, [['claude', '', 'opus']], 'the one that passed is not checked again');
+  assert.match(String(warned.mock.calls[0]?.arguments[0]), /couldn't save this result[^]*disk full/);
 });
 
 test('what was found with an earlier version is no longer held against a model', async () => {

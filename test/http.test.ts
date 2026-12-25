@@ -10,6 +10,7 @@ import { test } from 'node:test';
 import { EchoAgent } from '../src/agents.ts';
 import { PROJECT_ROOT, type AgentInfo } from '../src/config.ts';
 import { Installer, type RunResult } from '../src/install.ts';
+import { readLog } from '../src/log.ts';
 import { startBoard } from './board-server.ts';
 
 /** A raw request, for headers fetch won't let us set. */
@@ -52,6 +53,39 @@ test('create a room, post as you, and read it back as a participant that joined'
   } finally {
     await s.close();
   }
+});
+
+test('the same request posts once, also after a restart and when the room would refuse it now', async (t) => {
+  const runs = tempRuns();
+  let s = await startBoard(runs);
+  t.after(() => s.close());
+  const id = (await s.call('POST', '/api/rooms', { opening: 'Hi' })).body.id;
+  const other = (await s.call('POST', '/api/rooms', { opening: 'Hi' })).body.id;
+  for (const who of ['claude', 'codex']) await s.call('POST', `/api/rooms/${id}/join`, { who, via: 'app' });
+  const post = (body: object, room = id) => s.call('POST', `/api/rooms/${room}/post`, { as: 'you', request: 'request-1', ...body });
+  const count = async () => (await s.call('GET', `/api/rooms/${id}`)).body.entries.length;
+
+  const [first, twin] = await Promise.all([post({ text: 'Go ', to: ['A', 'B'] }), post({ text: 'Go ', to: ['A', 'B'] })]);
+  assert.deepEqual([first.status, first.body], [twin.status, twin.body]);
+  assert.equal(await count(), 2);
+  for (const body of [{ text: 'Stop', to: ['A', 'B'] }, { text: 'Go', to: ['A'] }, { text: 'Go' }, { text: 'Go', to: ['A', 'B'], visibility: 'private' }]) {
+    const r = await post(body);
+    assert.equal(r.status, 409);
+    assert.match(r.body.error, /already posted as message 2/);
+  }
+  assert.equal((await post({ text: 'Go' }, other)).status, 201, 'another room');
+  assert.equal((await post({ text: 'Go', as: 'A' })).status, 201, 'another author');
+  const read = await s.call('POST', `/api/rooms/${id}/read`, { as: 'B' });
+  assert.doesNotMatch(JSON.stringify(read.body), /request/, 'it is for the page only');
+
+  await s.close();
+  s = await startBoard(runs);
+  assert.deepEqual((await post({ text: 'Go', to: ['B', 'A'] })).body, first.body);
+  await s.call('POST', `/api/rooms/${id}/remove`, { participant: 'A' });
+  await s.call('POST', `/api/rooms/${id}/stop`, {});
+  assert.equal((await post({ text: 'Go', to: ['A', 'B'] })).status, 201, 'it is in the room, though it would be refused now');
+  assert.equal((await post({ text: 'Go', request: 'request-2' })).status, 409);
+  assert.equal(await count(), 4, 'with the notice about the removal');
 });
 
 test('private posts reach only their author and you', async () => {
@@ -141,6 +175,44 @@ test('a restarted board lists the same rooms', async () => {
     assert.deepEqual(room.entries.map((e: any) => e.text), ['still here']);
   } finally {
     await b.close();
+  }
+});
+
+test('a clean stop cuts off replies but leaves their rooms paused, to resume after a restart', async () => {
+  const runs = tempRuns();
+  let s = await startBoard(runs, { replyMs: 60_000 });
+  try {
+    const create = async (more: object) => (await s.call('POST', '/api/rooms', { agents: [{ kind: 'echo' }, { kind: 'echo' }], turnLimit: 2, ...more })).body.id;
+    const [replying, pausing, ended, waiting] = [await create({ opening: 'Go' }), await create({ opening: 'Go' }), await create({ opening: 'Go' }), await create({})];
+    await s.call('POST', `/api/rooms/${pausing}/pause`, {});
+    await s.call('POST', `/api/rooms/${ended}/stop`, {});
+    const get = async (id: string) => (await s.call('GET', `/api/rooms/${id}`)).body;
+    const statuses = async () => [(await get(replying)).status, (await get(pausing)).status, (await get(ended)).status, (await get(waiting)).status];
+    assert.deepEqual(await statuses(), ['running', 'pausing', 'stopped', 'waiting']);
+
+    await s.close();
+    for (const id of [replying, pausing]) {
+      const turns = readLog(join(runs, `${id}.jsonl`)).events.map((e) => e.type).filter((type) => type.startsWith('turn.'));
+      assert.deepEqual(turns, ['turn.started', 'turn.aborted'], 'the reply is cut off, and no other turn starts');
+    }
+
+    s = await startBoard(runs);
+    assert.deepEqual(await statuses(), ['paused', 'paused', 'stopped', 'waiting'], 'only the room you stopped has ended');
+    for (const id of [replying, pausing]) {
+      assert.match((await get(id)).statusReason, /server stopped/);
+      assert.equal((await s.call('POST', `/api/rooms/${id}/resume`, {})).status, 200);
+      let room = await get(id);
+      for (let i = 0; i < 100 && room.status !== 'finished'; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+        room = await get(id);
+      }
+      assert.equal(room.status, 'finished');
+      const of = (visibility: string) => room.entries.filter((e: any) => e.visibility === visibility);
+      assert.deepEqual(of('room').map((e: any) => e.author), ['you', 'A', 'B'], 'the agent that was cut off replies first');
+      assert.deepEqual(of('private').map((e: any) => [e.author, e.cut]), [['A', 'Geotalk was stopped.']], 'what was cut off is kept for you');
+    }
+  } finally {
+    await s.close();
   }
 });
 
@@ -365,7 +437,11 @@ test('you can add a connected session to a room, and the page can tell which one
     assert.equal((await add(two)).status, 409, 'it has not used geotalk yet');
     await tool('read_messages', { room: 1 });
     const first = await session();
-    assert.deepEqual(first.places, [{ id: one, number: 1, label: 'Agent A' }]);
+    assert.deepEqual(first.places, [{ id: one, number: 1, label: 'Temp 1' }]);
+    assert.deepEqual((await s.call('GET', '/api/connections')).body.apps[0].rooms, [], 'it has only looked in');
+    const seated = await add(one);
+    assert.deepEqual([seated.status, seated.body.label, seated.body.temp], [201, 'Agent A', undefined], 'adding one that looked in gives it a lasting name');
+    assert.match((await tool('read_messages', { room: 1 })).body.your_place, /The Mediator has added you to this room/);
     assert.deepEqual([first.connected, Date.now() - Date.parse(first.lastUsedAt) < 60_000], [true, true]);
 
     const waiting = tool('wait_for_messages', {}, { holdMs: 5_000 });
@@ -377,17 +453,58 @@ test('you can add a connected session to a room, and the page can tell which one
     assert.deepEqual((await session()).places.map((p: any) => p.number), [2, 1], 'its latest room first');
     assert.match((await add(two)).body.error, /already in this room/);
     assert.match((await add(one, 'someone-else')).body.error, /isn't connected/);
-    assert.equal((await tool('read_messages', { room: 2 }, { session: undefined, connection: 'conn-99999' })).body.you_are, 'Agent B');
+    assert.equal((await tool('read_messages', { room: 2 }, { session: undefined, connection: 'conn-99999' })).body.you_are, 'Temp 1');
 
     // Asking for a place in use: refused as always, and only you see that someone asked.
     const asked = await tool('read_messages', { room: 2, as: 'Agent A' }, { session: undefined, connection: 'conn-99999' });
-    assert.deepEqual([asked.status, asked.body], [409, { error: "You can't take that place." }]);
+    assert.equal(asked.status, 409);
+    assert.match(asked.body.error, /^Geotalk has just started/, 'you see it in the first minute too');
     const people = (await s.call('GET', `/api/rooms/${two}`)).body.participants;
     assert.deepEqual(people.map((p: any) => p.askedFor?.who ?? null), [null, 'claude', null]);
 
     await s.call('POST', '/api/connections/bye', { connection: 'conn-12345' });
     const closed = (await s.call('GET', '/api/connections')).body.apps[0].sessions.find((x: any) => x.link === 'session-abc');
     assert.deepEqual([closed.connected, closed.places.length, typeof closed.lastUsedAt], [false, 2, 'string'], 'a closed session is still known by its places');
+  } finally {
+    await s.close();
+  }
+});
+
+test('the log has the real reason a place was refused, and the agent does not; starts and stops are logged too', async () => {
+  const runs = tempRuns();
+  let ahead = 0;
+  const now = () => Date.now() + ahead;
+  let s = await startBoard(runs, { now });
+  const lines = () => readFileSync(join(runs, 'board', 'connections.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  try {
+    await s.call('POST', '/api/rooms', {});
+    const as = (app: string, session: string, args: object = {}) => s.call('POST', '/api/tools/read_messages', { as: app, connection: `conn-${session}`, session, args: { room: 1, ...args } });
+    const post = (app: string, session: string) => s.call('POST', '/api/tools/post_message', { as: app, connection: `conn-${session}`, session, args: { room: 1, text: 'Hi' } });
+    await post('claude', 'session-1'); // Agent A
+    await post('codex', 'session-2'); // Agent B
+    await as('codex', 'session-4'); // Temp 3
+    const early = await as('claude', 'session-3', { as: 'Agent A' });
+    assert.match(early.body.error, /^Geotalk has just started\. Ask again in \d+ seconds\.$/);
+    ahead = 60_000;
+    await as('claude', 'session-1');
+    for (const name of ['Agent A', 'Agent B', 'Agent Q', 'Mediator', 'Temp 3']) {
+      assert.deepEqual((await as('claude', 'session-3', { as: name })).body, { error: "You can't take that place." });
+    }
+    const refused = lines().filter((l) => l.type === 'tool.refused');
+    assert.deepEqual(refused.map((l) => [l.asked, l.why]), [
+      ['Agent A', 'geotalk had just started'],
+      ['Agent A', 'its session is still open'],
+      ['Agent B', 'it belongs to another app'],
+      ['Agent Q', 'nobody has that name'],
+      ['Mediator', "not an app session's place"],
+      ['Temp 3', 'it belongs to another app'],
+    ]);
+    assert.equal(refused[1].reason, "You can't take that place.");
+    await s.close();
+    s = await startBoard(runs, { now });
+    const runsSeen = lines().filter((l) => l.type.startsWith('server.'));
+    assert.deepEqual(runsSeen.map((l) => l.type), ['server.started', 'server.stopped', 'server.started']);
+    assert.deepEqual([runsSeen[0].run === runsSeen[1].run, runsSeen[1].run === runsSeen[2].run], [true, false]);
   } finally {
     await s.close();
   }
@@ -424,6 +541,8 @@ test('sharing a note and stopping a reply over the routes', async () => {
     const note = b.room.post('A', 'One. Two. Three.', { visibility: 'private', observed: 'stream' });
     const shared = await s.call('POST', `/api/rooms/${id}/share`, { entry: note.seq, text: 'Two.' });
     assert.deepEqual([shared.status, shared.body.author, shared.body.text, shared.body.shares.what], [201, 'you', 'Two.', "part of Agent A's note"]);
+    const again = async () => (await s.call('POST', `/api/rooms/${id}/share`, { entry: note.seq, text: 'One.', request: 'r1' })).body.seq;
+    assert.equal(await again(), await again(), 'sent twice with one id, it is there once');
     const wrong = await s.call('POST', `/api/rooms/${id}/share`, { entry: note.seq, text: 'Four.' });
     assert.deepEqual([wrong.status, wrong.body.error], [400, "That text isn't in the note. Choose a part exactly as it is written there."]);
     assert.equal((await s.call('POST', `/api/rooms/${id}/share`, { entry: String(note.seq), text: 'Two.' })).status, 404);
@@ -553,10 +672,14 @@ test('your post over the route can name who it is for', async () => {
     const id = (await s.call('POST', '/api/rooms', {})).body.id;
     const post = (body: object) => s.call('POST', `/api/rooms/${id}/post`, { as: 'you', text: 'Hi', ...body });
     const tool = (connection: string, name: string, args: unknown = {}, more = {}) => s.call('POST', `/api/tools/${name}`, { as: 'claude', connection, args, ...more });
-    for (const c of ['conn-aaaaa', 'conn-bbbbb']) await tool(c, 'read_messages', { room: 1 });
+    for (const [c, temp] of [['conn-aaaaa', 'temp-1'], ['conn-bbbbb', 'temp-2']]) {
+      await tool(c, 'read_messages', { room: 1 });
+      assert.equal((await post({ to: [temp] })).status, 404, 'nobody can write to one that only looks in');
+      assert.equal((await s.call('POST', `/api/rooms/${id}/join`, { session: c })).status, 201);
+    }
     assert.equal('to' in (await post({})).body, false, 'for everyone unless you say otherwise');
     for (const c of ['conn-aaaaa', 'conn-bbbbb']) await tool(c, 'read_messages', { room: 1 });
-    assert.deepEqual((await post({ text: 'Only B', to: ['B'] })).body.to, ['B']);
+    assert.deepEqual((await post({ text: 'Only B', to: ['B'] })).body.to, ['temp-2'], 'the log goes by the id that never changes');
     assert.equal((await tool('conn-aaaaa', 'wait_for_messages', {}, { holdMs: 20 })).body.status, 'waiting');
     assert.deepEqual((await tool('conn-bbbbb', 'wait_for_messages', {}, { holdMs: 20 })).body.messages.map((m: any) => [m.text, m.to]), [['Only B', ['Agent B']]]);
     for (const [to, status] of [[[], 400], ['B', 400], [null, 400], [['Q'], 404], [['you'], 400]] as const) assert.equal((await post({ to })).status, status, JSON.stringify(to));

@@ -156,7 +156,10 @@ test('a wait ends at its longest time, and can be cancelled', async () => {
   try {
     await Promise.all([m.open(), long.open()]);
     const id = (await s.call('POST', '/api/rooms', {})).body.id;
-    for (const x of [m, long]) await x.call('read_messages', { room: id }).result;
+    for (const x of [m, long]) {
+      await x.call('read_messages', { room: id }).result;
+      await x.call('post_message', { room: id, text: 'I am in', private: true }).result; // a private note joins, and wakes nobody
+    }
     const nothing = (await m.call('wait_for_messages').result).data;
     assert.equal(nothing.status, 'nothing_new');
     assert.deepEqual(nothing.rooms, [{ room: '1', you_are: 'Agent A', app_posts_left: 20, participants: [{ name: 'Agent B', status: 'busy' }] }]);
@@ -197,10 +200,13 @@ test('a session keeps its place: after a geotalk restart, after an app restart, 
     const plain = await helper('claude', 'not/an id');
     const codex = await helper('codex', SESSION); // Codex doesn't get its session from there
     const thread = { sessionId: '01998877-aaaa-7bbb-8ccc-ddddeeeeffff', threadId: 'thread-of-a-subagent' };
-    assert.equal((await you(claude)).data.you_are, 'Agent A');
-    assert.equal((await you(plain)).data.you_are, 'Agent B');
-    assert.equal((await you(codex, {}, thread)).data.you_are, 'Agent C');
-    assert.equal((await you(codex)).data.you_are, 'Agent D', 'a call without a session id goes by its connection');
+    // A private note joins too, and wakes nobody.
+    const join = async (m: ReturnType<typeof start>, meta = {}) => (await m.call('post_message', { room: id, text: 'I am in', private: true }, meta).result);
+    assert.equal((await you(claude)).data.you_are, 'Temp 1');
+    assert.equal((await join(claude)).data.you_are, 'Agent A');
+    assert.equal((await join(plain)).data.you_are, 'Agent B');
+    assert.equal((await join(codex, thread)).data.you_are, 'Agent C');
+    assert.equal((await join(codex)).data.you_are, 'Agent D', 'a call without a session id goes by its connection');
     assert.equal((await you(await helper('claude', SESSION))).data.you_are, 'Agent A', 'two programs, one session');
 
     await s.close();
@@ -212,7 +218,8 @@ test('a session keeps its place: after a geotalk restart, after an app restart, 
     assert.equal((await you(await helper('codex'), {}, thread)).data.you_are, 'Agent C');
     const back = await helper('claude');
     const early = await you(back, { as: 'Agent B' });
-    assert.deepEqual([early.isError, early.text], [true, "You can't take that place."], 'too soon after the start');
+    assert.equal(early.isError, true);
+    assert.match(early.text, /^Geotalk has just started\. Ask again in \d+ seconds\.$/, 'too soon after the start');
     ahead = 61_000;
     await s.call('POST', '/api/connections/hello', { connection: 'keeps-the-clock', as: 'claude' });
     assert.equal((await you(back, { as: 'Agent B' })).data.you_are, 'Agent B');
@@ -220,6 +227,31 @@ test('a session keeps its place: after a geotalk restart, after an app restart, 
     assert.equal((await s.call('GET', `/api/rooms/${id}`)).body.participants.length, 5, 'nobody was added');
   } finally {
     for (const m of mine) m.child.kill();
+    await s.close();
+  }
+});
+
+test('a wait in chosen rooms keeps to them across a geotalk restart', async () => {
+  const runs = tempRuns();
+  let s = await startBoard(runs);
+  const { port } = s;
+  const m = start('claude', port, ['--max-wait', '60'], '0a1b2c3d-1111-4222-8333-444455556666');
+  try {
+    const [one, two] = [(await s.call('POST', '/api/rooms', {})).body.id, (await s.call('POST', '/api/rooms', {})).body.id];
+    await m.open();
+    for (const id of [one, two]) await m.call('post_message', { room: id, text: 'In', private: true }).result;
+    const wait = m.call('wait_for_messages', { rooms: ['2'] });
+    const listening = async () => (await s.call('GET', '/api/connections')).body.apps[0].sessions.some((x: any) => x.listening);
+    await eventually(listening, 5_000);
+    await s.close();
+    s = await startBoard(runs, { port });
+    await eventually(listening, 10_000);
+    await s.call('POST', `/api/rooms/${one}/post`, { as: 'you', text: 'Not this one' });
+    await s.call('POST', `/api/rooms/${two}/post`, { as: 'you', text: 'This one' });
+    const heard = (await wait.result).data;
+    assert.deepEqual([heard.room, heard.messages.map((x: any) => x.text)], ['2', ['This one']]);
+  } finally {
+    m.child.kill();
     await s.close();
   }
 });

@@ -13,7 +13,7 @@
     "dev:page": "vite build --config web/vite.config.ts --watch",
     "check": "tsc -p . && tsc -p web",
     "talk-check": "node src/talk-check.ts",
-    "test": "node --test --test-timeout=60000 test/room.test.ts test/board.test.ts test/notes.test.ts test/rebuild.test.ts test/archive.test.ts test/http.test.ts test/agents.test.ts test/turns.test.ts test/talk-check.test.ts test/log.test.ts test/config.test.ts test/tools.test.ts test/connections.test.ts test/install.test.ts test/mcp.test.ts test/panels.test.ts"
+    "test": "node --test --test-timeout=60000 test/room.test.ts test/board.test.ts test/notes.test.ts test/rebuild.test.ts test/archive.test.ts test/http.test.ts test/agents.test.ts test/turns.test.ts test/talk-check.test.ts test/log.test.ts test/saving.test.ts test/config.test.ts test/tools.test.ts test/connections.test.ts test/install.test.ts test/mcp.test.ts test/panels.test.ts test/page.test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

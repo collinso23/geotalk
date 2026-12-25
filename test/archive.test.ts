@@ -40,7 +40,7 @@ test('a current-format room log opens in the viewer too', async () => {
   b.post(YOU, 'Opening');
   await b.settled();
   const a = readArchive('r', readLog(file).events);
-  assert.equal(a.format, 2);
+  assert.deepEqual([a.format, a.newer], [3, false]);
   assert.equal(a.title, 'Viewer check');
   assert.deepEqual(a.entries.map((e) => `${e.author}: ${e.text}`), ['you: Opening', 'A: A reply 1', 'B: B reply 1']);
 });

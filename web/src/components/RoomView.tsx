@@ -1,13 +1,19 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef } from 'react';
 import { labelOf } from '../format.ts';
+import { linkTo, newDay } from '../links.ts';
 import { YOU, type AppState, type Entry, type RoomSnapshot } from '../types.ts';
-import { EntryItem } from './EntryItem.tsx';
+import type { Drafts } from '../useDrafts.ts';
+import { BlockedNote } from './BlockedNote.tsx';
+import { DayLine, EntryItem } from './EntryItem.tsx';
 import { LiveTurn } from './LiveTurn.tsx';
 import { PostBox } from './PostBox.tsx';
 
 interface Props {
   room: RoomSnapshot;
   apps: AppState[];
+  drafts: Drafts;
+  /** The message you followed a link to. A new object each time, so following it again goes there again. */
+  goTo: { message: number } | null;
   announce: (text: string) => void;
   onUpdate: (room: RoomSnapshot) => void;
 }
@@ -31,7 +37,7 @@ function heard(room: RoomSnapshot, e: Entry): string {
 const turnOf = ({ active: a }: RoomSnapshot) => (a ? `${a.participant} ${a.turn} ${a.startedAt}` : '');
 
 /** The open room's dialogue. Its participants and options have panels of their own. */
-export function RoomView({ room, apps, announce, onUpdate }: Props) {
+export function RoomView({ room, apps, drafts, goTo, announce, onUpdate }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const hasAgents = room.participants.some((p) => p.agent);
   const hasApps = room.participants.some((p) => p.via === 'app');
@@ -82,19 +88,40 @@ export function RoomView({ room, apps, announce, onUpdate }: Props) {
     if (stick.current) d.scrollTop = d.scrollHeight;
   }, [room.id, room.entries.length, room.active?.turn, room.active?.pieces]);
 
+  // A link to a message goes there, once. After the effect above, which would go to the newest one.
+  const went = useRef<Props['goTo']>(null);
+  useLayoutEffect(() => {
+    if (!goTo || went.current === goTo) return;
+    const entry = document.getElementById(linkTo(room, goTo.message).slice(1));
+    if (!entry) return;
+    went.current = goTo;
+    stick.current = false;
+    entry.scrollIntoView({ block: 'center' });
+    entry.focus({ preventScroll: true });
+  }, [goTo, room]);
+
   return (
     <div className="room" ref={root}>
       <h3 className="sr-only">Messages</h3>
       {room.entries.length === 0 && <p className="empty">No messages yet.</p>}
       <ol className="messages">
-        {room.entries.map((e) => (
-          <EntryItem key={e.seq} entry={e} room={room} announce={announce} onUpdate={onUpdate} />
-        ))}
+        {room.entries.map((e, i) => {
+          const day = newDay(e.at, room.entries[i - 1]?.at);
+          return (
+            <Fragment key={e.seq}>
+              {day && <DayLine at={day} />}
+              <EntryItem entry={e} room={room} linked={goTo?.message === e.seq} announce={announce} onUpdate={onUpdate} />
+            </Fragment>
+          );
+        })}
       </ol>
 
-      {(room.active || room.status === 'running') && <LiveTurn key={room.id} room={room} onUpdate={onUpdate} />}
-
-      <PostBox room={room} apps={apps} onUpdate={onUpdate} />
+      {/* Both start afresh with another room. One key around them: neighbours with equal keys get mixed up. */}
+      <Fragment key={room.id}>
+        {(room.active || (room.status === 'running' && !room.blocked)) && <LiveTurn room={room} onUpdate={onUpdate} />}
+        <BlockedNote room={room} onUpdate={onUpdate} />
+      </Fragment>
+      <PostBox room={room} apps={apps} drafts={drafts} announce={announce} onUpdate={onUpdate} />
     </div>
   );
 }
