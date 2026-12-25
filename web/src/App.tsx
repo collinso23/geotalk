@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, errorText } from './api.ts';
 import { membersOf } from './format.ts';
 import { ArchiveView } from './components/ArchiveView.tsx';
+import { BoardNotes } from './components/BoardNotes.tsx';
 import { ConnectionsView } from './components/ConnectionsView.tsx';
 import { NewRoomForm } from './components/NewRoomForm.tsx';
 import { Participants } from './components/Participants.tsx';
@@ -13,10 +14,10 @@ import { RoomList } from './components/RoomList.tsx';
 import { RoomOptions } from './components/RoomOptions.tsx';
 import { RoomView } from './components/RoomView.tsx';
 import { Panel, PanelArea, PanelsMenu } from './panels/Panels.tsx';
-import type { AppState, Boot, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
+import type { AppState, Boot, LogProblem, RoomSnapshot, RoomSummary, Summary, View } from './types.ts';
 
 type Live = 'connecting' | 'live' | 'reconnecting';
-type LiveEvent = { type: 'room'; summary: RoomSummary; room: RoomSnapshot } | { type: 'connections'; apps: AppState[] };
+type LiveEvent = { type: 'room'; summary: RoomSummary; room: RoomSnapshot } | { type: 'connections'; apps: AppState[]; problem: LogProblem };
 
 /** The views with `next` in place, unless a newer state of that room is already there. */
 function withView(prev: Record<string, View>, next: View): Record<string, View> {
@@ -33,6 +34,7 @@ export function App() {
   /** What the main area shows when no room is open. */
   const [panel, setPanel] = useState<'new' | 'connections' | null>(null);
   const [apps, setApps] = useState<AppState[] | null>(null);
+  const [problem, setProblem] = useState<LogProblem>(null);
   const [live, setLive] = useState<Live>('connecting');
   const [error, setError] = useState('');
   const [announcement, setAnnouncement] = useState('');
@@ -88,7 +90,10 @@ export function App() {
     };
     source.onmessage = (e) => {
       const data = JSON.parse(e.data) as LiveEvent;
-      if (data.type === 'connections') setApps(data.apps);
+      if (data.type === 'connections') {
+        setApps(data.apps);
+        setProblem(data.problem);
+      }
       if (data.type !== 'room') return;
       const before = summariesRef.current[data.room.id];
       // The open room reads its new messages out itself (RoomView).
@@ -144,6 +149,8 @@ export function App() {
         </button>
         <PanelsMenu />
       </header>
+
+      <BoardNotes apps={apps ?? []} problem={problem} onApps={setApps} />
 
       <PanelArea>
         <Panel id="rooms" title="Rooms">

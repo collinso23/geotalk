@@ -2,7 +2,7 @@
 // built page. server.ts runs it for real; tests run it on a temporary port with
 // fake agents. It answers only this machine's own page (Host and Origin checks).
 
-import { existsSync, readdirSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -13,9 +13,9 @@ import { BoardRoom, type AgentSpec, type GuestSpec, type Hooks } from './board.t
 import type { AgentInfo } from './config.ts';
 import { Connections, connectionsLog, linkOf, type AppConnections, type Caller } from './connections.ts';
 import type { Installer, Setup, Target } from './install.ts';
-import { JsonlLog, readLog } from './log.ts';
+import { JsonlLog, readLog, SaveError, type Append } from './log.ts';
 import { RoomNumbers } from './numbers.ts';
-import { isVisible, LOG_FORMAT, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
+import { canGoOn, isVisible, MAX_TEXT, MAX_TITLE, RoomError, type AgentRecord, type Participant } from './room.ts';
 import { addSession, APPS, isApp, isRoom, runTool, SHUTDOWN, type AppKind, type ToolContext } from './tools.ts';
 
 export interface BoardDeps {
@@ -33,9 +33,16 @@ export interface BoardDeps {
   describeAgent: (roomId: string, participantId: string, kind: AgentKind) => Partial<AgentRecord>;
   /** The clock, for tests. */
   now?: () => number;
+  /** How a line is added to a log, for tests where that fails. */
+  append?: Append;
+  /** Makes a room's id, for tests where one is taken. */
+  newId?: () => string;
   /** Connect and Disconnect. Left out, the page can't change the apps' settings. */
   installer?: Installer;
 }
+
+/** Set while the connections log can't be written (see Connections.problem). */
+export type LogProblem = Connections['problem'];
 
 /** One app on the Connections page: its sessions, your switch, and the rooms it has joined. */
 export type AppState = AppConnections & {
@@ -64,6 +71,8 @@ export class HttpError extends Error {
 const NOT_VISIBLE = 'Each CLI adds its own system prompt, tool definitions and user-level settings/memory; those are not captured here.';
 const MAX_AGENTS = 12;
 const ROOM_STATUS: Record<RoomError['code'], number> = { invalid: 400, missing: 404, conflict: 409 };
+/** Something couldn't be saved. Not 503: that says geotalk is stopping (see src/mcp.ts). */
+const NOT_SAVED = 507;
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -113,6 +122,8 @@ function who(body: any): string {
   return as;
 }
 
+const reasonOf = (err: unknown): string => (err instanceof SaveError ? err.detail : err instanceof Error ? err.message : String(err));
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
@@ -134,16 +145,19 @@ export function createBoard(deps: BoardDeps) {
   const listeners = new Set<() => void>();
   const inProgress = new Set<AbortController>();
   // These logs are in a subfolder, so loadSaved doesn't take them for rooms.
-  const numbers = new RoomNumbers(join(deps.runsDir, 'board', 'rooms.jsonl'));
+  const numbers = new RoomNumbers(join(deps.runsDir, 'board', 'rooms.jsonl'), deps.append);
   const connections = new Connections({
-    ...connectionsLog(join(deps.runsDir, 'board', 'connections.jsonl')),
+    ...connectionsLog(join(deps.runsDir, 'board', 'connections.jsonl'), deps.append),
     now: deps.now,
     onChange: () => {
       broadcastConnections();
       for (const fn of listeners) fn();
     },
   });
-  const expiry = setInterval(() => connections.expire(), 10_000);
+  const expiry = setInterval(() => {
+    connections.expire();
+    connections.retry();
+  }, 10_000);
   expiry.unref();
   const tools: ToolContext = {
     rooms: () => [...rooms.values()],
@@ -196,13 +210,17 @@ export function createBoard(deps: BoardDeps) {
     for (const res of clients) res.write(line);
   }
 
+  const connectionsEvent = () => ({ type: 'connections', apps: appStates(), problem: connections.problem });
+
   function broadcastConnections(): void {
-    if (clients.size > 0) send({ type: 'connections', apps: appStates() });
+    if (clients.size > 0) send(connectionsEvent());
   }
 
-  function hooksFor(id: string, log: JsonlLog): Hooks {
+  const fileOf = (id: string) => join(deps.runsDir, `${id}.jsonl`);
+
+  function hooksFor(id: string): Hooks {
     return {
-      log,
+      log: new JsonlLog(fileOf(id), deps.append),
       onChange: broadcast,
       makeAgent: (p, resume) => deps.makeAgent(id, p, resume),
       describeAgent: (pid, kind) => deps.describeAgent(id, pid, kind),
@@ -210,11 +228,12 @@ export function createBoard(deps: BoardDeps) {
   }
 
   function broadcast(b: BoardRoom): void {
+    if (rooms.get(b.id) !== b) return; // still being made or rebuilt, or given up
     send({ type: 'room', summary: b.summary(), room: b.snapshot() });
     for (const fn of listeners) fn();
   }
 
-  /** Rebuilds every current-format room in the runs folder; older formats are kept read-only. */
+  /** Rebuilds every room in the runs folder that geotalk can go on with (see canGoOn). The others are kept read-only. */
   function loadSaved(): { rooms: number; archived: number; notes: string[] } {
     const notes: string[] = [];
     if (!existsSync(deps.runsDir)) return { rooms: 0, archived: 0, notes };
@@ -223,21 +242,31 @@ export function createBoard(deps: BoardDeps) {
       const id = basename(name, '.jsonl');
       try {
         const { events, skipped } = readLog(file);
+        if (events.length === 0 && skipped === 0) throw new Error('making this room was never finished');
         if (skipped > 0) notes.push(`${name}: skipped ${skipped} unreadable line(s).`);
-        const first = events[0];
-        if (first?.type === 'room.created' && first.format === LOG_FORMAT) {
-          rooms.set(id, BoardRoom.restore(id, events, hooksFor(id, new JsonlLog(file))));
+        if (canGoOn(events)) {
+          const b = BoardRoom.restore(id, events, hooksFor(id));
+          if (!b.room.participant('you')) throw new Error('making this room was never finished');
+          b.startOff();
+          if (b.blocked) notes.push(`${name}: can't be saved (${b.blocked.reason}).`);
+          rooms.set(id, b);
         } else {
           archives.set(id, readArchive(id, events, skipped));
         }
       } catch (err) {
-        notes.push(`Not loaded: ${name} (${err instanceof Error ? err.message : String(err)})`);
+        notes.push(`Not loaded: ${name} (${reasonOf(err)})`);
       }
     }
     // Rooms without a number get one, in the order they were made.
     const made = (r: BoardRoom | ArchivedLog) => (r instanceof BoardRoom ? r.room.createdAt : (r.createdAt ?? ''));
     const all = [...rooms.values(), ...archives.values()].sort((a, b) => made(a).localeCompare(made(b)) || a.id.localeCompare(b.id));
-    for (const r of all) r.number = numbers.of(r.id);
+    for (const r of all) {
+      try {
+        r.number = numbers.of(r.id);
+      } catch (err) {
+        notes.push(`${r.id}: ${reasonOf(err)}`); // shown without a number
+      }
+    }
     return { rooms: rooms.size, archived: archives.size, notes };
   }
 
@@ -272,15 +301,66 @@ export function createBoard(deps: BoardDeps) {
     const title = optional(body?.title, MAX_TITLE, 'Title');
     const turnLimit = Number(body?.turnLimit ?? deps.limits.defaultTurnLimit);
     const anonymous = flag(body?.anonymous, true, '"anonymous"');
-    const id = newId();
-    const b = BoardRoom.create(
-      id,
-      { title, settings: { turnLimit, announceLabels: body?.announceLabels !== false, anonymous }, agents, notVisible: NOT_VISIBLE },
-      hooksFor(id, new JsonlLog(join(deps.runsDir, `${id}.jsonl`))),
-    );
-    b.number = numbers.of(id);
+    const id = reserve();
+    let b: BoardRoom | undefined;
+    try {
+      const number = numbers.of(id); // first, so a room can't be there without one
+      b = BoardRoom.create(
+        id,
+        { title, settings: { turnLimit, announceLabels: body?.announceLabels !== false, anonymous }, agents, notVisible: NOT_VISIBLE },
+        hooksFor(id),
+      );
+      b.number = number;
+      if (opening.trim()) b.post('you', opening);
+    } catch (err) {
+      // There is no such room, so its number stays unused and the file goes, which reserve() made just now.
+      b?.giveUp('making this room failed');
+      try {
+        rmSync(fileOf(id), { force: true });
+      } catch {
+        // the next start may then list what there is of it
+      }
+      throw err instanceof SaveError ? new SaveError("Geotalk couldn't save the new room, so it wasn't made.", err) : err;
+    }
     rooms.set(id, b);
-    if (opening.trim()) b.post('you', opening);
+    broadcast(b);
+    return b;
+  }
+
+  /** Makes the empty log of a new room and returns its id. An id that has a file already is left alone, and another one is taken. */
+  function reserve(): string {
+    for (let tries = 0; tries < 100; tries++) {
+      const id = (deps.newId ?? newId)();
+      if (rooms.has(id) || archives.has(id)) continue;
+      try {
+        mkdirSync(deps.runsDir, { recursive: true });
+        closeSync(openSync(fileOf(id), 'wx')); // fails if it exists
+        return id;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw new SaveError("Geotalk couldn't make a file for the new room.", err);
+      }
+    }
+    throw new HttpError(500, "Geotalk couldn't find a free id for the new room.");
+  }
+
+  /**
+   * Your Try again for a room that couldn't be saved. A second one is built from
+   * its log, and takes its place only once it is whole and can be saved.
+   */
+  async function tryAgain(id: string): Promise<BoardRoom> {
+    await live(id).settled(); // an agent that was cut off is gone first
+    const old = live(id);
+    if (!old.blocked) return old;
+    let events;
+    try {
+      events = readLog(fileOf(id)).events;
+    } catch (err) {
+      throw new SaveError("Geotalk can't read this room's log.", err);
+    }
+    if (!canGoOn(events)) throw new SaveError("This room's log is damaged, so geotalk doesn't go on with it.", 'Its first line is missing or changed.');
+    const b = BoardRoom.restore(id, events, hooksFor(id), 'retry');
+    b.takeOver(old);
+    rooms.set(id, b);
     broadcast(b);
     return b;
   }
@@ -288,7 +368,8 @@ export function createBoard(deps: BoardDeps) {
   function live(id: string): BoardRoom {
     const b = rooms.get(id);
     if (b) return b;
-    if (archives.has(id)) throw new HttpError(409, 'This log is in an older format and is shown read-only.');
+    const log = archives.get(id);
+    if (log) throw new HttpError(409, log.newer ? 'This room needs a newer geotalk, so it is shown read-only.' : 'This log is in an older format and is shown read-only.');
     throw new HttpError(404, 'No room with that id.');
   }
 
@@ -323,9 +404,10 @@ export function createBoard(deps: BoardDeps) {
     } catch (err) {
       held = false;
       // A cancelled wait isn't a refusal.
-      if (err instanceof RoomError && !gone.signal.aborted) {
+      if ((err instanceof RoomError || err instanceof SaveError) && !gone.signal.aborted) {
         const as = body?.args?.as;
-        connections.refused(caller, name, err.message, room, { ...(typeof as === 'string' ? { asked: as.slice(0, 140) } : {}), ...(err.why ? { why: err.why } : {}) });
+        const why = err instanceof SaveError ? err.detail : err.why;
+        connections.refused(caller, name, err.message, room, { ...(typeof as === 'string' ? { asked: as.slice(0, 140) } : {}), ...(why ? { why } : {}) });
       }
       throw err;
     } finally {
@@ -413,7 +495,7 @@ export function createBoard(deps: BoardDeps) {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       res.write('retry: 2000\n\n');
       // Sent first, so a page knows the sessions from the start and after a dropped connection.
-      res.write(`data: ${JSON.stringify({ type: 'connections', apps: appStates() })}\n\n`);
+      res.write(`data: ${JSON.stringify(connectionsEvent())}\n\n`);
       clients.add(res);
       req.on('close', () => clients.delete(res));
       return;
@@ -482,7 +564,7 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
 
-    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit|approve-changes|remove|let-back)$/);
+    const action = path.match(/^\/api\/rooms\/([\w-]+)\/(join|post|read|rename|pause|resume|stop|limit|more|app-limit|approve-changes|remove|let-back|try-again)$/);
     if (req.method === 'POST' && action) {
       const body = await readJson(req);
       const b = live(action[1]);
@@ -514,6 +596,9 @@ export function createBoard(deps: BoardDeps) {
           return;
         case 'read':
           json(res, 200, b.readAs(who(body)));
+          return;
+        case 'try-again':
+          json(res, 200, (await tryAgain(b.id)).snapshot());
           return;
         case 'rename':
           b.rename(body?.title);
@@ -565,8 +650,9 @@ export function createBoard(deps: BoardDeps) {
       return;
     }
     handle(req, res).catch((err) => {
-      const status = err instanceof HttpError ? err.status : err instanceof RoomError ? ROOM_STATUS[err.code] : 500;
+      const status = err instanceof HttpError ? err.status : err instanceof RoomError ? ROOM_STATUS[err.code] : err instanceof SaveError ? NOT_SAVED : 500;
       if (status === 500) console.error(err);
+      if (err instanceof SaveError) console.error(`${err.message} ${err.detail}`);
       if (res.destroyed) return; // the caller is gone, e.g. a cancelled wait
       if (!res.headersSent) json(res, status, { error: err instanceof Error ? err.message : String(err) });
       else res.end();
@@ -591,8 +677,14 @@ export function createBoard(deps: BoardDeps) {
       clearInterval(keepAlive);
       clearInterval(expiry);
       for (const call of inProgress) call.abort(SHUTDOWN);
-      connections.stopped();
-      for (const b of rooms.values()) if (b.status === 'running' || b.status === 'pausing') b.stop();
+      for (const b of rooms.values()) {
+        try {
+          if (b.status === 'running' || b.status === 'pausing') b.stop();
+        } catch (err) {
+          b.giveUp(reasonOf(err)); // its reply still has to end
+        }
+      }
+      connections.stopped(); // last, so the line means that everything before it was done
       for (const res of clients) res.end();
       clients.clear();
     },

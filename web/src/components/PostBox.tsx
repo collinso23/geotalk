@@ -6,6 +6,7 @@ import type { AppState, Entry, ParticipantView, RoomSnapshot } from '../types.ts
 const YOU_MAY_POST = ['waiting', 'paused', 'finished', 'failed'];
 
 function hint(room: RoomSnapshot, picked: ParticipantView[]): string {
+  if (room.blocked) return 'This room can’t be saved now. You can write; send it once Try again has worked.';
   const hasAgents = room.participants.some((p) => p.agent);
   const next = room.next?.label ?? 'the next agent';
   if (picked.length > 0 && YOU_MAY_POST.includes(room.status)) {
@@ -40,7 +41,7 @@ export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: Ap
   const others = membersOf(room).filter((p) => p.id !== 'you');
   const picked = pick.room === room.id ? others.filter((p) => pick.ids.includes(p.id)) : [];
   const choose = (ids: string[]) => setPick({ room: room.id, ids });
-  const canPost = YOU_MAY_POST.includes(room.status);
+  const canPost = YOU_MAY_POST.includes(room.status) && !room.blocked;
 
   async function submit(e?: FormEvent) {
     e?.preventDefault();
@@ -69,7 +70,7 @@ export function PostBox({ room, apps, onUpdate }: { room: RoomSnapshot; apps: Ap
         rows={3}
         value={text}
         aria-describedby="post-hint"
-        placeholder={canPost ? 'Write as the Mediator. Ctrl+Enter sends.' : 'You can write now; pause the room to send.'}
+        placeholder={canPost ? 'Write as the Mediator. Ctrl+Enter sends.' : room.blocked ? 'You can write now, and send once the room can be saved.' : 'You can write now; pause the room to send.'}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {

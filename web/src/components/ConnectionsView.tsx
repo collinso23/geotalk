@@ -154,7 +154,7 @@ function AppPanel({ state, setup, onApps, onSetup, onOpenRoom, announce }: Panel
       <label className="switch">
         <input type="checkbox" role="switch" checked={state.on} onChange={(e) => setAccess(e.target.checked)} />
         <span>
-          {name} may use geotalk <span className="hint">({state.on ? 'on' : 'off: every geotalk tool refuses'})</span>
+          {name} may use geotalk <span className="hint">({state.on ? 'on' : state.offBecause ? 'off since geotalk started, to be safe: every geotalk tool refuses' : 'off: every geotalk tool refuses'})</span>
         </span>
       </label>
 

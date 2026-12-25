@@ -81,10 +81,14 @@ server.listen(config.port, '127.0.0.1', () => {
   for (const note of loaded.notes) console.warn(`  ${note}`);
 });
 
+let stopping = false;
 function shutdown(): void {
+  if (stopping) return;
+  stopping = true;
   board.shutdown();
   server.close();
   setTimeout(() => process.exit(0), 300).unref();
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// Ctrl+C, a request to end, and on Windows closing the window and Ctrl+Break. After
+// anything else, such as a power cut, the next start keeps the apps switched off.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK'] as const) process.on(signal, shutdown);

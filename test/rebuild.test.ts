@@ -169,9 +169,9 @@ test('lines of an unknown type are ignored, and other formats are refused', asyn
   const r = restoreFrom([...events, { type: 'something.from.later', data: { x: 1 } }]);
   assert.equal(r.b.status, 'finished');
 
-  const future = events.map((e, i) => (i === 0 ? { ...e, data: { ...e.data, format: 3 } } : e));
-  assert.throws(() => restoreFrom(future), /Not a format-2 room log/);
-  assert.throws(() => restoreFrom([{ type: 'conversation.created', data: { id: 'x' } }]), /Not a format-2 room log/);
+  const future = events.map((e, i) => (i === 0 ? { ...e, data: { ...e.data, format: 4 } } : e));
+  assert.throws(() => restoreFrom(future), /this geotalk can go on with/);
+  assert.throws(() => restoreFrom([{ type: 'conversation.created', data: { id: 'x' } }]), /this geotalk can go on with/);
 });
 
 test("a reply keeps the tool calls seen in the CLI's output, and a rebuilt room continues from each agent's running totals", async () => {

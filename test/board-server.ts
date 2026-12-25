@@ -8,6 +8,7 @@ import { EchoAgent } from '../src/agents.ts';
 import type { AgentInfo } from '../src/config.ts';
 import { createBoard } from '../src/http.ts';
 import type { Installer } from '../src/install.ts';
+import type { Append } from '../src/log.ts';
 
 const AGENTS: AgentInfo[] = [
   { kind: 'claude', label: 'Claude Code', path: null, version: null, available: false, models: [] },
@@ -16,12 +17,14 @@ const AGENTS: AgentInfo[] = [
 ];
 
 /** `port` 0 picks a free one. */
-export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number } = {}) {
+export async function startBoard(runsDir: string, options: { port?: number; installer?: Installer; testBoard?: boolean; now?: () => number; append?: Append; newId?: () => string } = {}) {
   const board = createBoard({
     runsDir,
     installer: options.installer,
     testBoard: options.testBoard,
     now: options.now,
+    append: options.append,
+    newId: options.newId,
     pageDir: join(runsDir, 'no-page-here'),
     agentInfo: AGENTS,
     limits: { defaultTurnLimit: 4 },

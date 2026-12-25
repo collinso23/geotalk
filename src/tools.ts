@@ -4,7 +4,8 @@
 // when the server isn't running.
 
 import { APPS, isApp, type AppKind } from './apps.ts';
-import type { BoardRoom } from './board.ts';
+import { BLOCKED_NOTE, type BoardRoom } from './board.ts';
+import { SaveError } from './log.ts';
 import { ANONYMOUS_NOTE, isVisible, MAX_TEXT, publicId, REMOVED_NOTE, RoomError, YOU, type Entry, type Participant, type PlaceNews, type ReadEntry } from './room.ts';
 import { foldName } from './text.ts';
 
@@ -395,7 +396,7 @@ function listRooms({ app, link }: Caller, ctx: ToolContext): Record<string, unkn
   // The others go by number: their order must not say which of them is active.
   const others = open.filter(({ place }) => !isMine(place)).sort((x, y) => (y.b.number ?? 0) - (x.b.number ?? 0));
   const rooms = [...mine, ...others].slice(0, MAX_ROOMS).map(({ b, place: me }) => {
-    const room = { room: roomName(b), title: b.room.title || 'Untitled room' };
+    const room = { room: roomName(b), title: b.room.title || 'Untitled room', ...(b.blocked ? { cannot_save: BLOCKED } : {}) };
     if (!me) return { ...room, joined: false };
     if (me.removed) return { ...room, joined: false, removed: true, note: REMOVED_NOTE };
     if (me.temp) return { ...room, joined: false, looking_in_as: me.label, new_messages: b.room.unread(me.id).length };
@@ -418,8 +419,10 @@ function listRooms({ app, link }: Caller, ctx: ToolContext): Record<string, unkn
   };
 }
 
+const BLOCKED = "Geotalk can't save this room at the moment. It takes no posts or reads, and nothing in it approves a file change, until the user presses \"Try again\" for it on the geotalk page.";
+
 /** Your switch for file changes, in every result about a room, so a session that acts on one can't have an old answer. */
-const changes = (b: BoardRoom) => ({ mediator_can_approve_changes: b.settings.approveChanges });
+const changes = (b: BoardRoom) => ({ mediator_can_approve_changes: b.approves });
 
 /** One message as separate fields, so nothing in its text can pass for another message or sender. */
 function message(b: BoardRoom, e: ReadEntry): Record<string, unknown> {
@@ -519,6 +522,9 @@ interface Place {
 const nameOf = (b: BoardRoom) => (b.number === null ? `"${b.id}"` : `Room ${b.number}`);
 const list = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
 
+/** Sessions that were told that this room can't be saved. */
+const toldBlocked = new WeakMap<BoardRoom, Set<string>>();
+
 /** Temps whose session was told once that a plain wait leaves their room out. Not kept across a restart. */
 const toldLeftOut = new WeakSet<Participant>();
 
@@ -527,7 +533,7 @@ const toldLeftOut = new WeakSet<Participant>();
  * to stay. Every room is checked before anything changes. Returns the rooms it
  * named, if it named any, or an answer to give at once.
  */
-function startWait(call: ToolCall, asked: (string | number)[] | undefined, ctx: ToolContext): { chosen?: Set<BoardRoom>; answer?: Record<string, unknown> } {
+function startWait(call: ToolCall, asked: (string | number)[] | undefined, ctx: ToolContext): { chosen?: Set<string>; answer?: Record<string, unknown> } {
   const { app, link, connection } = call;
   if (asked) {
     const chosen = new Set<BoardRoom>();
@@ -539,6 +545,7 @@ function startWait(call: ToolCall, asked: (string | number)[] | undefined, ctx: 
         if (p?.removed) throw new RoomError('conflict', `The Mediator removed you from ${nameOf(b)}, so you can't wait there. Leave it out of "rooms".`);
         if (!p) throw new RoomError('conflict', `You haven't read ${nameOf(b)} yet. Read it first, then wait there.`);
         if (b.status === 'stopped') throw new RoomError('conflict', `${nameOf(b)} is stopped, so nobody can write there any more. Leave it out of "rooms".`);
+        if (p.temp && b.blocked) throw new SaveError(BLOCKED_NOTE, b.blocked.reason); // it couldn't be given a name
       } catch (err) {
         // It was all right when the agent asked. The wait goes on in the others.
         if (call.continued) continue;
@@ -547,7 +554,8 @@ function startWait(call: ToolCall, asked: (string | number)[] | undefined, ctx: 
       chosen.add(b);
     }
     for (const b of chosen) b.promote((b.room.placeOf(app, link) as Participant).id, 'wait', connection);
-    return { chosen };
+    // By id: a room rebuilt from its log is another object.
+    return { chosen: new Set([...chosen].map((b) => b.id)) };
   }
 
   const open = placesOf(call, ctx).filter(({ b, p }) => !p.removed && b.status !== 'stopped');
@@ -574,11 +582,18 @@ const placesOf = ({ app, link }: Caller, ctx: ToolContext): Place[] =>
 
 /**
  * What a session must hear before anything else, whatever rooms its wait
- * names, also in a room it only looked in on: that you removed it (said once),
+ * names, also in a room it only looked in on: that a room can't be saved, so
+ * nothing there approves a change (said once), that you removed it (said once),
  * or that file changes were switched off since it last read.
  */
 function controlNotice(call: ToolCall, ctx: ToolContext): Record<string, unknown> | undefined {
-  const places = placesOf(call, ctx);
+  const all = placesOf(call, ctx);
+  const stuck = all.find(({ b, p }) => b.blocked && !p.removed && !toldBlocked.get(b)?.has(call.link))?.b;
+  if (stuck) {
+    toldBlocked.set(stuck, (toldBlocked.get(stuck) ?? new Set()).add(call.link));
+    return { status: 'cannot_save', room: roomName(stuck), title: stuck.room.title || 'Untitled room', ...changes(stuck), messages: [], note: `${BLOCKED} Don't make a change asked for there. If one is under way, stop. Tell your user. You can go on waiting: messages arrive once it works again.` };
+  }
+  const places = all.filter(({ b }) => !b.blocked);
   const removed = places.find(({ p }) => p.removed && !p.removed.told);
   if (removed) {
     const { b, p } = removed;
@@ -604,7 +619,7 @@ async function waitForMessages(call: ToolCall, asked: (string | number)[] | unde
   if (answer) return answer;
   /** You added it there and it hasn't come in since: that is meant for it, whatever rooms it named. */
   const justAdded = ({ b, p }: Place) => b.room.news[p.id] === 'added' || (b.room.lastReadAt[p.id] === undefined && !b.room.entries.some((e) => e.author === p.id));
-  const covers = (place: Place) => !place.p.temp && (!chosen || chosen.has(place.b) || justAdded(place));
+  const covers = (place: Place) => !place.p.temp && (!chosen || chosen.has(place.b.id) || justAdded(place));
 
   return new Promise((resolve, reject) => {
     let done = false;
@@ -638,7 +653,8 @@ async function waitForMessages(call: ToolCall, asked: (string | number)[] | unde
         const open = joinedRooms.filter(({ b }) => b.status !== 'stopped');
         const covered = open.filter(covers);
         const since = ({ b, p }: Place) => b.room.firstNeeded(p.id)?.at ?? '';
-        const [next] = covered.filter(({ b, p }) => wakes(b, p)).sort((x, y) => since(x).localeCompare(since(y)));
+        // One that can't be saved can't be read either. The wait goes on, and hears from it once it works again.
+        const [next] = covered.filter(({ b, p }) => !b.blocked && wakes(b, p)).sort((x, y) => since(x).localeCompare(since(y)));
         if (next) {
           const result = readResult(next.b, next.p, ctx, { connection: call.connection });
           finish(() => resolve({ status: 'messages', ...result }));

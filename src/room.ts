@@ -12,7 +12,28 @@ import { foldName, isPlainLine } from './text.ts';
  * is `room.created` with this number; logs in any other format (including
  * format 1, which had no number) are shown read-only (see archive.ts).
  */
-export const LOG_FORMAT = 2;
+export const LOG_FORMAT = 3;
+/**
+ * The formats geotalk can go on with. 3 reads just like 2. Its number keeps a
+ * geotalk from before temporary names, which would misread them, from going on
+ * with the room: to it, 3 is a format it doesn't know, so it only shows it.
+ */
+const GOES_ON_WITH = [2, 3];
+
+/**
+ * The format it takes to read a log: the one its first line gives, or a higher
+ * one that a `room.needs` line asks for later. When a new kind of line would be
+ * misread by an older geotalk, raise LOG_FORMAT, and in a room of a lower
+ * format write `room.needs` with { format } before the first such line.
+ */
+export function formatOf(events: LoggedEvent[]): number {
+  const needs = events.filter((e) => e.type === 'room.needs').map((e) => (typeof e.format === 'number' ? e.format : LOG_FORMAT + 1));
+  return Math.max(typeof events[0]?.format === 'number' ? events[0].format : 1, ...needs);
+}
+
+/** Whether a log is a room geotalk can go on with. Any other is shown read-only. */
+export const canGoOn = (events: LoggedEvent[]): boolean =>
+  events[0]?.type === 'room.created' && GOES_ON_WITH.includes(events[0].format) && formatOf(events) <= LOG_FORMAT;
 
 /** You, the person at the page. Every room has you as a participant. */
 export const YOU = 'you';
@@ -257,6 +278,10 @@ export function firstChars(entries: Entry[], maxChars = Infinity): Entry[] {
 /** Whether an entry is waiting for `reader` (see Entry.to). */
 const isFor = (e: Entry, reader: string) => !e.to || e.to.includes(reader);
 
+/**
+ * Every change is written to the log first and made after that. So if a write
+ * fails, what is here is still what is saved.
+ */
 export class Room {
   readonly id: string;
   title: string;
@@ -371,8 +396,8 @@ export class Room {
     if (spec.link) participant.link = spec.link;
     if (spec.agent) participant.agent = spec.agent;
     else if (id !== YOU) participant.view = spec.view ?? 'conversation';
-    this.add(participant);
     this.log.write('participant.joined', { participant });
+    this.add(participant);
     return participant;
   }
 
@@ -382,8 +407,8 @@ export class Room {
     while (this.participant(`temp-${n}`) || this.named(`Temp ${n}`)) n += 1; // a name you typed yourself
     const participant: Participant = { id: `temp-${n}`, who: spec.who, via: spec.via, label: `Temp ${n}`, joinedAt: new Date().toISOString(), temp: true, view: 'conversation' };
     if (spec.link) participant.link = spec.link;
-    this.add(participant);
     this.log.write('participant.joined', { participant });
+    this.add(participant);
     return participant;
   }
 
@@ -403,9 +428,8 @@ export class Room {
     const next = this.resolveId({ label: options.label });
     const label = options.label ?? `Agent ${next}`;
     this.checkLabel(label, label, false);
-    const from = p.label;
+    this.log.write('participant.promoted', { participant: id, publicId: next, label, from: p.label, by, ...(options.connection ? { connection: options.connection } : {}) });
     this.setName(p, next, label, by);
-    this.log.write('participant.promoted', { participant: id, publicId: next, label, from, by, ...(options.connection ? { connection: options.connection } : {}) });
     return p;
   }
 
@@ -427,24 +451,25 @@ export class Room {
 
   /** Takes a participant out of the room. It stays listed, so its messages keep their sender and nobody gets its name. */
   remove(id: string): void {
-    const at = new Date().toISOString();
-    this.require(id).removed = { at };
+    const p = this.require(id);
     this.log.write('participant.removed', { participant: id });
+    p.removed = { at: new Date().toISOString() };
   }
 
   /** Lets it back in, with its name and read marker as they were. */
   letBack(id: string): void {
-    delete this.require(id).removed;
-    this.news[id] = 'returned';
+    const p = this.require(id);
     this.log.write('participant.returned', { participant: id });
+    delete p.removed;
+    this.news[id] = 'returned';
   }
 
   /** Notes that a removed participant's session knows it. */
   toldRemoved(id: string): void {
     const p = this.require(id);
     if (!p.removed || p.removed.told) return;
-    p.removed.told = true;
     this.log.write('participant.told', { participant: id });
+    p.removed.told = true;
   }
 
   /**
@@ -456,28 +481,31 @@ export class Room {
    */
   relink(id: string, link: string, connection?: string): void {
     const p = this.require(id);
-    const from = p.link;
-    const left = this.setLink(p, link, new Date().toISOString());
-    this.log.write('participant.linked', { participant: id, link, ...(from ? { from } : {}), ...(left ? { left: left.id, outcome: left.temp ? 'dropped' : left.retired ? 'retired' : 'freed' } : {}), ...(connection ? { connection } : {}) });
+    const left = this.leaves(p, link);
+    this.log.write('participant.linked', { participant: id, link, ...(p.link ? { from: p.link } : {}), ...(left ? { left: left.place.id, outcome: left.outcome } : {}), ...(connection ? { connection } : {}) });
+    this.setLink(p, link, new Date().toISOString());
   }
 
-  /**
-   * Also how a log is replayed, so rooms from before places were retired come
-   * out the same. Returns the place the session left, if it had one.
-   */
-  private setLink(p: Participant, link: string, at: string): Participant | undefined {
-    const other = this.placeOf(p.who, link);
-    if (other && other !== p) {
-      delete other.link;
-      // A temp never wrote anything, so nothing needs its name any more.
-      if (other.temp) this.drop(other);
-      // Going back undoes a move: the place it had taken is free again, for the session it belongs to.
-      else if (p.retired?.by !== other.id) other.retired = { at, by: p.id };
+  /** The place a session leaves by taking `p`, and what becomes of it. */
+  private leaves(p: Participant, link: string): { place: Participant; outcome: 'dropped' | 'retired' | 'freed' } | undefined {
+    const place = this.placeOf(p.who, link);
+    if (!place || place === p) return undefined;
+    // A temp never wrote anything, so nothing needs its name any more. Going back undoes a
+    // move: the place it had taken is free again, for the session it belongs to.
+    return { place, outcome: place.temp ? 'dropped' : p.retired?.by === place.id ? 'freed' : 'retired' };
+  }
+
+  /** Also how a log is replayed, so rooms from before places were retired come out the same. */
+  private setLink(p: Participant, link: string, at: string): void {
+    const left = this.leaves(p, link);
+    if (left) {
+      delete left.place.link;
+      if (left.outcome === 'dropped') this.drop(left.place);
+      else if (left.outcome === 'retired') left.place.retired = { at, by: p.id };
     }
     delete p.retired;
     p.link = link;
     this.news[p.id] = 'taken';
-    return other === p ? undefined : other;
   }
 
   private drop(p: Participant): void {
@@ -501,9 +529,9 @@ export class Room {
       at: new Date().toISOString(),
       ...options.extra,
     };
+    this.log.write('entry.posted', { entry });
     this.entries.push(entry);
     this.noteTitle(entry);
-    this.log.write('entry.posted', { entry });
     return entry;
   }
 
@@ -558,9 +586,6 @@ export class Room {
     const marker = this.readUpTo[reader] ?? 0;
     const seen = entries.length < all.length ? (entries.at(-1)?.seq ?? 0) : this.entries.length;
     const to = from <= marker + 1 ? Math.max(marker, seen) : marker;
-    this.readUpTo[reader] = to;
-    this.lastReadAt[reader] = new Date().toISOString();
-    delete this.news[reader];
     this.log.write('read', {
       participant: reader,
       from: marker,
@@ -570,6 +595,7 @@ export class Room {
       rereadFrom: from,
       ...(options.connection ? { connection: options.connection } : {}),
     });
+    this.wasRead(reader, to);
     return { entries, remaining: all.length - entries.length };
   }
 
@@ -582,9 +608,6 @@ export class Room {
     const from = this.readUpTo[reader] ?? 0;
     const to = Math.max(from, Math.min(options.upTo ?? this.entries.length, this.entries.length));
     const entries = this.unread(reader, to);
-    this.readUpTo[reader] = to;
-    this.lastReadAt[reader] = new Date().toISOString();
-    delete this.news[reader];
     this.log.write('read', {
       participant: reader,
       from,
@@ -594,7 +617,14 @@ export class Room {
       ...(options.turn !== undefined ? { turn: options.turn } : {}),
       ...(options.connection ? { connection: options.connection } : {}),
     });
+    this.wasRead(reader, to);
     return entries;
+  }
+
+  private wasRead(reader: string, to: number): void {
+    this.readUpTo[reader] = to;
+    this.lastReadAt[reader] = new Date().toISOString();
+    delete this.news[reader];
   }
 
   /** An entry as `reader` gets it from a read: the whole record for you and for the full view, else the conversation only. */

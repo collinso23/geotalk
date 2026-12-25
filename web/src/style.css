@@ -240,6 +240,10 @@ button.danger { color: var(--bad); }
 .badge.needs-you { border-color: var(--accent); background: var(--a-soft); color: var(--accent); font-weight: 600; }
 .badge.hidden-chars { border-color: var(--bad); color: var(--bad); }
 .badge.readonly { border-color: var(--muted); }
+.badge.cannot-save { border-color: var(--bad); color: var(--bad); }
+.board-notes { margin: 0 0 12px; padding: 8px 12px; border: 1px solid var(--warn); border-radius: 6px; }
+.board-notes p, .blocked-note p { margin: 0 0 6px; }
+.blocked-note { margin: 12px 0; padding: 8px 12px; border: 1px solid var(--bad); border-radius: 6px; }
 
 .pill {
   display: inline-block;

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { labelOf } from '../format.ts';
 import type { AppState, RoomSnapshot } from '../types.ts';
+import { BlockedNote } from './BlockedNote.tsx';
 import { EntryItem } from './EntryItem.tsx';
 import { PostBox } from './PostBox.tsx';
 
@@ -98,6 +99,7 @@ export function RoomView({ room, apps, announce, onUpdate }: Props) {
         </div>
       )}
 
+      <BlockedNote key={room.id} room={room} onUpdate={onUpdate} />
       <PostBox room={room} apps={apps} onUpdate={onUpdate} />
     </div>
   );

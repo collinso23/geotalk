@@ -18,7 +18,8 @@ export function ArchiveView({ log, runsDir }: { log: ArchivedLog; runsDir: strin
     <div className="room">
       <div className="log-note">
         <p className="reason">
-          <span className="badge readonly">read-only</span> Older log format ({log.format}). Geotalk shows it as it was saved and doesn't continue it.
+          <span className="badge readonly">read-only</span>{' '}
+          {log.newer ? `This room needs a newer geotalk (log format ${log.format}). This one shows its messages and doesn't continue it.` : `Older log format (${log.format}). Geotalk shows it as it was saved and doesn't continue it.`}
         </p>
         <p className="hint">
           Log: {runsDir}\{log.id}.jsonl{log.createdAt ? ` · created ${fmtWhen(log.createdAt)}` : ''} · {log.lineCount} lines
