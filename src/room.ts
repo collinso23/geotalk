@@ -8,23 +8,35 @@ import type { AgentKind, ToolActivity, Usage } from './agents.ts';
 import { foldName, isPlainLine } from './text.ts';
 
 /**
- * The log format this code writes and can continue. A room log's first line
- * is `room.created` with this number; logs in any other format (including
- * format 1, which had no number) are shown read-only (see archive.ts).
+ * The log format of new rooms. A room log's first line is `room.created` with
+ * this number.
  */
-export const LOG_FORMAT = 3;
+export const LOG_FORMAT = 4;
 /**
- * The formats geotalk can go on with. 3 reads just like 2. Its number keeps a
- * geotalk from before temporary names, which would misread them, from going on
- * with the room: to it, 3 is a format it doesn't know, so it only shows it.
+ * The formats geotalk can go on with. Logs in any other (including format 1,
+ * which had no number) are shown read-only (see archive.ts). 3 and 4 read just
+ * like 2. Their numbers keep an older geotalk, which would misread something in
+ * them, from going on with the room: it doesn't know them, so it only shows it.
+ * 3 came with temporary names, and 4 with agents that post by themselves (see
+ * formatFor).
  */
-const GOES_ON_WITH = [2, 3];
+const GOES_ON_WITH = [2, 3, 4];
+
+/**
+ * The format it takes to read a line. An older geotalk would run an agent that
+ * posts by itself as one that doesn't, show an agent's thinking to whoever has
+ * the full view, and pass on a note you share as your own words. When another
+ * kind of line would be misread, raise LOG_FORMAT and add that line here.
+ */
+export function formatFor(type: string, { participant, entry }: Record<string, any>): number {
+  const isNew = type === 'participant.joined' ? participant.agent?.tools : type === 'entry.posted' && (entry.thinking ?? entry.shares);
+  return isNew ? 4 : 2;
+}
 
 /**
  * The format it takes to read a log: the one its first line gives, or a higher
- * one that a `room.needs` line asks for later. When a new kind of line would be
- * misread by an older geotalk, raise LOG_FORMAT, and in a room of a lower
- * format write `room.needs` with { format } before the first such line.
+ * one that a `room.needs` line asks for later. In a room of a lower format, such
+ * a line comes before the first one that needs it (see GuardedLog in board.ts).
  */
 export function formatOf(events: LoggedEvent[]): number {
   const needs = events.filter((e) => e.type === 'room.needs').map((e) => (typeof e.format === 'number' ? e.format : LOG_FORMAT + 1));

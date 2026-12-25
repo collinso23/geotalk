@@ -104,31 +104,87 @@ test('a number that got into the file although its write failed is not given aga
 
 // ---- formats ---------------------------------------------------------------------
 
-test('geotalk goes on with formats 2 and 3, unless a later line needs more', () => {
+test('geotalk goes on with formats 2 to 4, unless a later line needs more', () => {
   const log = (format: unknown, ...more: object[]): LoggedEvent[] => [{ type: 'room.created', format, id: 'r', settings: {} } as LoggedEvent, ...(more as LoggedEvent[])];
-  assert.deepEqual([1, 2, 3, 4, undefined, '3'].map((f) => canGoOn(log(f))), [false, true, true, false, false, false]);
-  assert.equal(canGoOn(log(2, { type: 'room.needs', format: 3 })), true);
+  assert.deepEqual([1, 2, 3, 4, 5, undefined, '4'].map((f) => canGoOn(log(f))), [false, true, true, true, false, false, false]);
+  assert.equal(canGoOn(log(2, { type: 'room.needs', format: 4 })), true);
   assert.deepEqual([formatOf(log(2, { type: 'room.needs', format: 5 })), canGoOn(log(2, { type: 'room.needs', format: 5 }))], [5, false]);
-  assert.equal(canGoOn(log(3, { type: 'room.needs' })), false, 'one it cannot read is not a yes');
+  assert.equal(canGoOn(log(4, { type: 'room.needs' })), false, 'one it cannot read is not a yes');
   assert.equal(canGoOn([]), false);
 });
 
 test('a room that needs a newer geotalk is only shown, and its log is not touched', async () => {
   const runs = folder();
   const file = join(runs, '2026-12-25_000000_abcd.jsonl');
-  const lines = [{ type: 'room.created', format: 2, id: 'r', title: 'Later', settings: { approveChanges: true } }, { type: 'entry.posted', entry: { seq: 1, author: 'you', text: 'Hi' } }, { type: 'room.needs', format: 4 }];
+  const lines = [{ type: 'room.created', format: 2, id: 'r', title: 'Later', settings: { approveChanges: true } }, { type: 'entry.posted', entry: { seq: 1, author: 'you', text: 'Hi' } }, { type: 'room.needs', format: 5 }];
   writeFileSync(file, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   const before = readFileSync(file);
   const s = await startBoard(runs);
   try {
     const [room] = (await s.call('GET', '/api/rooms')).body;
-    assert.deepEqual([room.readOnly, room.format, room.newer, room.title], [true, 4, true, 'Later']);
+    assert.deepEqual([room.readOnly, room.format, room.newer, room.title], [true, 5, true, 'Later']);
     const post = await s.call('POST', `/api/rooms/${room.id}/post`, { as: 'you', text: 'Hi' });
     assert.deepEqual([post.status, post.body.error], [409, 'This room needs a newer geotalk, so it is shown read-only.']);
   } finally {
     await s.close();
   }
   assert.deepEqual(readFileSync(file), before);
+});
+
+/** A log that is only in memory. */
+const inMemory = (lines: LoggedEvent[]) => ({ write: (type: string, data: object) => void lines.push(JSON.parse(JSON.stringify({ type, at: '2026-12-25T00:00:00.000Z', ...data }))) });
+
+/** The log of a room with one agent, as an older geotalk made it. */
+function olderRoom(format: number): LoggedEvent[] {
+  const lines: LoggedEvent[] = [];
+  BoardRoom.create('r', { settings: { turnLimit: 9, announceLabels: true }, agents: [{ kind: 'echo' }] }, { log: inMemory(lines), onChange: () => {}, makeAgent: () => new FakeAgent('A') });
+  lines[0].format = format;
+  return lines;
+}
+
+test('an older room keeps older geotalks out before the first line that they would misread', async () => {
+  const kinds: Record<string, (b: BoardRoom, agent: FakeAgent) => unknown> = {
+    'thinking, which they would show to others': (b, agent) => {
+      agent.extra = { thinking: ['a thought'] };
+      b.post(YOU, 'Go');
+    },
+    'a shared note, which they would take for your own words': (b) => b.share(b.room.post('A', 'My note', { visibility: 'private', observed: 'stream' }).seq, 'My note'),
+    'an agent that posts by itself, which they would run as one that does not': (b) => b.join({ kind: 'echo' }),
+  };
+  for (const format of [2, 3]) {
+    for (const [name, step] of Object.entries(kinds)) {
+      const lines = olderRoom(format);
+      const agent = new FakeAgent('A');
+      const hooks: Hooks = { log: inMemory(lines), onChange: () => {}, makeAgent: () => agent, describeAgent: () => ({ tools: ['post_message'] }) };
+      const b = BoardRoom.restore('r', structuredClone(lines), hooks);
+      b.post(YOU, 'As before');
+      await b.settled();
+      b.rename('As before');
+      assert.deepEqual([b.format, lines.some((e) => e.type === 'room.needs')], [format, false], 'what they can read keeps nobody out');
+
+      await step(b, agent);
+      await b.settled();
+      const at = lines.findIndex((e) => e.type === 'room.needs');
+      const { type, participant, entry } = lines[at + 1];
+      assert.deepEqual([lines[at].format, type === 'participant.joined' ? 'an agent' : Object.keys(entry).find((k) => k === 'thinking' || k === 'shares')], [4, participant ? 'an agent' : name.startsWith('thinking') ? 'thinking' : 'shares'], name);
+      assert.deepEqual([b.format, b.snapshot().format, formatOf(lines)], [4, 4, 4]);
+
+      const again = BoardRoom.restore('r', structuredClone(lines), hooks);
+      await step(again, agent);
+      await again.settled();
+      assert.equal(lines.filter((e) => e.type === 'room.needs').length, 1, 'once is enough, also after a restart');
+    }
+  }
+});
+
+test('a new room needs no such line: its first one says it', async () => {
+  const lines: LoggedEvent[] = [];
+  const agent = new FakeAgent('A');
+  agent.extra = { thinking: ['a thought'] };
+  const b = BoardRoom.create('r', { settings: { turnLimit: 9, announceLabels: true }, agents: [{ kind: 'echo' }] }, { log: inMemory(lines), onChange: () => {}, makeAgent: () => agent, describeAgent: () => ({ tools: ['post_message'] }) });
+  b.post(YOU, 'Go');
+  await b.settled();
+  assert.deepEqual([lines[0].format, b.format, lines.filter((e) => e.type === 'room.needs')], [4, 4, []]);
 });
 
 // ---- a room -----------------------------------------------------------------------
@@ -139,7 +195,7 @@ function held(b: BoardRoom) {
   const { status, turnsUsed } = b.snapshot();
   const people = room.participants.map((p) => ({ ...p, removed: p.removed && { told: p.removed.told }, retired: p.retired?.by }));
   const agents = { sessions: b['sessionIds'], introduced: [...b['introduced']], unfinished: [...b['unfinished']], lastSpeaker: b.lastSpeaker };
-  return JSON.parse(JSON.stringify({ title: room.title, status: ['running', 'pausing'].includes(status) ? 'paused' : status, turnsUsed, settings: b.settings, people, entries: room.entries, read: room.readUpTo, readers: Object.keys(room.lastReadAt).sort(), agents }));
+  return JSON.parse(JSON.stringify({ format: b.format, title: room.title, status: ['running', 'pausing'].includes(status) ? 'paused' : status, turnsUsed, settings: b.settings, people, entries: room.entries, read: room.readUpTo, readers: Object.keys(room.lastReadAt).sort(), agents }));
 }
 
 type Step = (b: BoardRoom, agent: FakeAgent) => unknown;
@@ -149,12 +205,13 @@ const TURN_KINDS = ['room.created', 'participant.joined', 'entry.posted', 'read'
  * Runs `steps` in a room with one agent, again and again, each time on a log that
  * fails at the next of their writes. Whichever it is, the room must hold just what
  * was saved, and take nothing more. `during` is what the agent does with geotalk's
- * tools in its turns. Returns the room from the run in which nothing failed.
+ * tools in its turns. `from` is the log of a room to go on with, instead of a new
+ * one. Returns the room from the run in which nothing failed.
  */
-async function everyWriteFails(steps: Step[], kinds: string[], during?: (b: BoardRoom, turn: Turn, n: number) => void): Promise<BoardRoom> {
+async function everyWriteFails(steps: Step[], kinds: string[], { during, from = [] }: { during?: (b: BoardRoom, turn: Turn, n: number) => void; from?: LoggedEvent[] } = {}): Promise<BoardRoom> {
   /** Runs all steps on a log that fails from write number `failAt` on. Each step runs even if an earlier one failed. */
   async function run(failAt: number) {
-    const saved: LoggedEvent[] = [];
+    const saved: LoggedEvent[] = structuredClone(from);
     let writes = 0;
     let b: BoardRoom;
     const agent = new FakeAgent('A');
@@ -172,7 +229,7 @@ async function everyWriteFails(steps: Step[], kinds: string[], during?: (b: Boar
       ...(during ? { describeAgent: () => ({ tools: ['post_message', 'read_messages'] }) } : {}),
     };
     try {
-      b = BoardRoom.create('r', { settings: { turnLimit: 3, announceLabels: true, anonymous: true }, agents: [{ kind: 'echo' }] }, hooks);
+      b = from.length > 0 ? BoardRoom.restore('r', structuredClone(from), hooks) : BoardRoom.create('r', { settings: { turnLimit: 3, announceLabels: true, anonymous: true }, agents: [{ kind: 'echo' }] }, hooks);
     } catch (err) {
       assert.ok(err instanceof SaveError);
       return { saved, writes, room: null };
@@ -197,7 +254,7 @@ async function everyWriteFails(steps: Step[], kinds: string[], during?: (b: Boar
   assert.equal(whole.room?.status, 'stopped', 'every step ran');
   for (let failAt = 1; failAt <= whole.writes; failAt++) {
     const { saved, room, hooks } = await run(failAt);
-    assert.equal(saved.length, failAt - 1);
+    assert.equal(saved.length, from.length + failAt - 1);
     if (!room) continue;
     assert.equal(room.blocked?.reason, 'disk full');
     assert.equal(room.approves, false);
@@ -278,7 +335,7 @@ test('the same goes for what an agent does during its turn, and for replies that
     call(() => b.postInTurn(`Note ${n}: first line`, 'private'));
     call(() => b.readInTurn(undefined, 1_000));
   };
-  const b = await everyWriteFails(steps, [...TURN_KINDS, 'turn.aborted', 'turn.failed'], during);
+  const b = await everyWriteFails(steps, [...TURN_KINDS, 'turn.aborted', 'turn.failed'], { during });
   assert.deepEqual(wrong, []);
   const ends = b.room.entries.filter((e) => e.input !== undefined);
   assert.deepEqual(ends.map((e) => [e.turn, e.cut]), [[1, undefined], [2, 'You stopped this reply.'], [2, 'A broke'], [2, undefined]]);
@@ -401,6 +458,19 @@ test('a room that cannot be saved refuses everything, tells waiting sessions, an
   } finally {
     await s.close();
   }
+});
+
+test('the same goes for an older room that comes to need a newer geotalk', async () => {
+  const steps: Step[] = [
+    (b, agent) => {
+      agent.extra = { thinking: ['a thought'] };
+      b.post(YOU, 'Go');
+    },
+    (b) => b.settled(),
+    (b) => b.stop(),
+  ];
+  const b = await everyWriteFails(steps, ['room.reopened', 'room.needs', 'turn.completed'], { from: olderRoom(3) });
+  assert.equal(b.format, 4);
 });
 
 test('a reply ends when what it posts cannot be saved, and after Try again the agent gets the same messages', async (t) => {

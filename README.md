@@ -305,11 +305,11 @@ npm run talk-check
 
 ## Log files and formats
 
-What is in a log file is never altered or deleted. (Only a new room that couldn't be saved while it was being made leaves no file.) Each log's first line says its **format** (`room.created` with `format: 3`); logs written before formats were numbered are format 1.
+What is in a log file is never altered or deleted. (Only a new room that couldn't be saved while it was being made leaves no file.) Each log's first line says its **format** (`room.created` with `format: 4`); logs written before formats were numbered are format 1.
 
-- **Formats 2 and 3:** when the server starts, it rebuilds every such room in `runs/` from its log, marked "from log". A room that was running when the server stopped comes back paused. You can continue any of them; each agent continues its own CLI session (Claude session id or Codex thread id, read from the log), and the log gets a `room.reopened` line, then continues.
+- **Formats 2, 3 and 4:** when the server starts, it rebuilds every such room in `runs/` from its log, marked "from log". A room that was running when the server stopped comes back paused. You can continue any of them; each agent continues its own CLI session (Claude session id or Codex thread id, read from the log), and the log gets a `room.reopened` line, then continues.
 - **Older formats** (including every conversation saved before rooms existed) are listed **read-only**. You can read their messages and their raw log lines, but nothing can be posted to them or resumed. Geotalk doesn't translate old formats into new ones, so a later change to the format only makes older logs read-only.
-- **Newer formats** are read-only too, so an older geotalk doesn't misread them. That is all that sets format 3 apart from format 2: a geotalk from before temporary names doesn't know it. A `room.needs` line with a `format` says the same for a room that starts to need a newer geotalk later on. Rooms in format 2 can't be protected from geotalks made before that line existed.
+- **Newer formats** are read-only too, so an older geotalk doesn't misread them. That is all that sets these three apart: 3 came with temporary names, and 4 with agents that post by themselves. An older room gets a `room.needs` line with `format: 4` before the first line that an older geotalk would misread: an agent with geotalk's tools, an entry with an agent's thinking, or a note you share. From then on, an older geotalk only shows the room. Rooms in format 2 can't be protected from geotalks made before that line existed.
 
 Lines that can't be read are skipped and counted at startup. If the last line was cut off, for example by a power cut, it stays as it is, and the next line starts on a line of its own, after a `log.recovered` line.
 
@@ -322,7 +322,7 @@ Everything is written to the log first and counts only after that. If a write fa
 - **A result of the self-check** counts until geotalk stops. At the next start it checks again.
 - **Switching file changes or an app off** works at once anyway, because off is the safe side. It is saved as soon as that is possible. Switching on counts only once it is saved.
 
-A session that looks in joins with `temp: true` and an id such as `temp-1`. That id stays in the log for good. When it gets its lasting name, a `participant.promoted` line gives its `label`, the id that others see (`publicId`), the name it had (`from`), and whether a `post`, a `wait` or the `page` caused it (`by`). A geotalk from before temporary names doesn't know these lines, so don't go back to one with rooms used since. It shows rooms in format 3 read-only, but misreads those in format 2.
+A session that looks in joins with `temp: true` and an id such as `temp-1`. That id stays in the log for good. When it gets its lasting name, a `participant.promoted` line gives its `label`, the id that others see (`publicId`), the name it had (`from`), and whether a `post`, a `wait` or the `page` caused it (`by`). A geotalk from before temporary names doesn't know these lines, so don't go back to one with rooms used since. It shows rooms in formats 3 and 4 read-only, but misreads those in format 2.
 
 When a session takes back a place, the room's log gets a `participant.linked` line: the `participant`, its new session (`link`), the session that had it before (`from`), the place this one left (`left`), what became of that place (`outcome`: `retired`, `freed` when the session undid a move, or `dropped` when it was only a temporary name), and the `connection`.
 

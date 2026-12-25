@@ -40,7 +40,7 @@ test('a current-format room log opens in the viewer too', async () => {
   b.post(YOU, 'Opening');
   await b.settled();
   const a = readArchive('r', readLog(file).events);
-  assert.deepEqual([a.format, a.newer], [3, false]);
+  assert.deepEqual([a.format, a.newer], [4, false]);
   assert.equal(a.title, 'Viewer check');
   assert.deepEqual(a.entries.map((e) => `${e.author}: ${e.text}`), ['you: Opening', 'A: A reply 1', 'B: B reply 1']);
 });
@@ -50,13 +50,13 @@ test('a log from a later format still opens read-only', () => {
   writeFileSync(
     file,
     [
-      { at: '2027-01-01T00:00:00.000Z', type: 'room.created', format: 3, title: 'From the future' },
+      { at: '2027-01-01T00:00:00.000Z', type: 'room.created', format: 5, title: 'From the future' },
       { at: '2027-01-01T00:00:01.000Z', type: 'thing.said', entry: { author: 'x', text: 'hello', at: '2027-01-01T00:00:01.000Z' } },
       { at: '2027-01-01T00:00:02.000Z', type: 'other' },
     ].map((l) => JSON.stringify(l)).join('\n') + '\n',
   );
   const a = readArchive('later', readLog(file).events);
-  assert.deepEqual([a.format, a.title, a.lineCount, a.entries.length], [3, 'From the future', 3, 1]);
+  assert.deepEqual([a.format, a.newer, a.title, a.lineCount, a.entries.length], [5, true, 'From the future', 3, 1]);
 });
 
 const RUNS = join(PROJECT_ROOT, 'runs');

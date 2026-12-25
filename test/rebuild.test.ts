@@ -192,7 +192,7 @@ test('lines of an unknown type are ignored, and other formats are refused', asyn
   const r = restoreFrom([...events, { type: 'something.from.later', data: { x: 1 } }]);
   assert.equal(r.b.status, 'finished');
 
-  const future = events.map((e, i) => (i === 0 ? { ...e, data: { ...e.data, format: 4 } } : e));
+  const future = events.map((e, i) => (i === 0 ? { ...e, data: { ...e.data, format: 5 } } : e));
   assert.throws(() => restoreFrom(future), /this geotalk can go on with/);
   assert.throws(() => restoreFrom([{ type: 'conversation.created', data: { id: 'x' } }]), /this geotalk can go on with/);
 });

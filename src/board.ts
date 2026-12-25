@@ -24,6 +24,8 @@ import {
   checkText,
   checkTitle,
   firstChars,
+  formatFor,
+  formatOf,
   isMember,
   isVisible,
   LOG_FORMAT,
@@ -171,19 +173,30 @@ const REBUILT = {
  * A room's log, which takes nothing more after a write that failed: what is in
  * memory then still is what was saved, and nothing can be missing in between.
  * Only rebuilding the room from its log ends that (see takeOver).
+ *
+ * Before the first line that an older geotalk would misread, it notes that the
+ * room needs a newer one from here on (see formatFor).
  */
 class GuardedLog implements EventLog {
   failed: { at: string; reason: string } | null = null;
   onFail: () => void = () => {};
+  /** The format it takes to read what is in the log so far. */
+  format: number;
   private readonly inner: EventLog;
 
-  constructor(inner: EventLog) {
+  constructor(inner: EventLog, format: number) {
     this.inner = inner;
+    this.format = format;
   }
 
   write(type: string, data: Record<string, unknown>): void {
     if (this.failed) throw new SaveError(BLOCKED_NOTE, this.failed.reason);
+    const format = formatFor(type, data);
     try {
+      if (format > this.format) {
+        this.inner.write('room.needs', { format });
+        this.format = format;
+      }
       this.inner.write(type, data);
     } catch (err) {
       const error = new SaveError(BLOCKED_NOTE, err);
@@ -206,8 +219,6 @@ export class BoardRoom {
   lastSpeaker: string | null = null;
   lastError = '';
 
-  /** 2 or 3, from the first line of its log (see LOG_FORMAT). */
-  readonly format: number;
   private readonly hooks: Hooks;
   private readonly log: GuardedLog;
   private rebuilt = REBUILT.restart;
@@ -233,11 +244,10 @@ export class BoardRoom {
    */
   private revision = Date.now();
 
-  private constructor(room: Room, settings: Settings, hooks: Hooks, log: GuardedLog, format: number) {
+  private constructor(room: Room, settings: Settings, hooks: Hooks, log: GuardedLog) {
     this.room = room;
     this.settings = settings;
     this.hooks = hooks;
-    this.format = format;
     this.log = log;
     log.onFail = () => {
       this.active?.controller.abort();
@@ -248,6 +258,11 @@ export class BoardRoom {
   /** Set once something couldn't be saved. From then on the room takes nothing (see GuardedLog). `reason` is for you only. */
   get blocked(): { at: string; reason: string } | null {
     return this.log.failed;
+  }
+
+  /** The format it takes to read this room's log (see formatOf). */
+  get format(): number {
+    return this.log.format;
   }
 
   /** Whether your posts here may approve file changes now. */
@@ -282,7 +297,7 @@ export class BoardRoom {
       approveChanges: options.settings.approveChanges === true,
     };
     const title = options.title?.trim() ? checkTitle(options.title) : '';
-    const log = new GuardedLog(hooks.log);
+    const log = new GuardedLog(hooks.log, LOG_FORMAT);
     log.write('room.created', {
       format: LOG_FORMAT,
       id,
@@ -290,7 +305,7 @@ export class BoardRoom {
       settings,
       ...(options.notVisible ? { notVisible: options.notVisible } : {}),
     });
-    const b = new BoardRoom(new Room(id, log, { title, anonymous: settings.anonymous }), settings, hooks, log, LOG_FORMAT);
+    const b = new BoardRoom(new Room(id, log, { title, anonymous: settings.anonymous }), settings, hooks, log);
     b.room.join({ id: YOU, who: 'you', via: 'page', label: 'Mediator' });
     for (const spec of options.agents ?? []) b.addAgent(spec);
     b.statusReason = b.waitingReason();
@@ -318,8 +333,8 @@ export class BoardRoom {
       // Off unless you switched it on, also in rooms from before it existed.
       approveChanges: created.settings?.approveChanges === true,
     };
-    const log = new GuardedLog(hooks.log);
-    const b = new BoardRoom(new Room(id, log), settings, hooks, log, created.format);
+    const log = new GuardedLog(hooks.log, formatOf(events));
+    const b = new BoardRoom(new Room(id, log), settings, hooks, log);
     b.rebuilt = REBUILT[why];
     for (const e of events) {
       if (b.room.apply(e)) continue;
